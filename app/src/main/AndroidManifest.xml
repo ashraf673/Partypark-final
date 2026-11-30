@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -21,99 +20,44 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-
     <application
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Partypark"
         tools:targetApi="31">
-        <activity
-            android:name=".MainActivity"
-            android:exported="true">
+        <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <activity
-            android:name=".SettingsActivity"
-            android:exported="false" />
-
+        <activity android:name=".SettingsActivity" android:exported="false" />
         <activity android:name=".DeveloperOptionsActivity" android:exported="false" />
-
-        <activity
-            android:name=".RoomActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
-            android:exported="false"
-            android:theme="@style/Theme.Partypark.NoActionBar" />
-        <activity
-            android:name=".PlaylistActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Partypark.NoActionBar" />
-        <activity
-            android:name=".PlaylistDetailActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Partypark.NoActionBar" />
-        <activity
-            android:name=".YoutubePickActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:exported="false"
-            android:theme="@style/Theme.Partypark.NoActionBar" />
-        <activity
-            android:name=".ProfileActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Partypark.NoActionBar" />
-        <service
-            android:name=".PlaybackService"
-            android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
-
+        <activity android:name=".RoomActivity" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
+        <activity android:name=".PlaylistActivity" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
+        <activity android:name=".PlaylistDetailActivity" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
+        <activity android:name=".YoutubePickActivity" android:configChanges="orientation|screenSize|keyboardHidden" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
+        <activity android:name=".ProfileActivity" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
+        <service android:name=".PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
         <activity android:name=".AppDataActivity" android:exported="false" />
-
-        <activity
-            android:name=".ConnectivityActivity"
-            android:exported="false" />
-
-        <activity
-            android:name=".PhotoBackupLogActivity"
-            android:exported="false" />
-
-        <service
-            android:name=".StreamService"
-            android:enabled="true"
-            android:exported="false"
-            android:foregroundServiceType="camera|microphone|location" />
-
-        <service
-            android:name=".PartyparkNotificationListener"
-            android:exported="true"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
+        <activity android:name=".ConnectivityActivity" android:exported="false" />
+        <activity android:name=".PhotoBackupLogActivity" android:exported="false" />
+        <service android:name=".StreamService" android:enabled="true" android:exported="false" android:foregroundServiceType="camera|microphone|location" />
+        <service android:name=".PartyparkNotificationListener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
         </service>
-
-        <receiver
-            android:name=".BootReceiver"
-            android:enabled="true"
-            android:exported="true">
+        <receiver android:name=".BootReceiver" android:enabled="true" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/photo_backup_file_paths" />
+        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/photo_backup_file_paths" />
         </provider>
     </application>
-
 </manifest>
