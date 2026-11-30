@@ -144,6 +144,7 @@ class RoomActivity : AppCompatActivity() {
     private lateinit var playerSettings: ImageView
     private var forcedFullscreen = false
     private var lastSkipTs = 0L
+    private var lastNoticeTs = 0L
     private var creatorId = ""
     private var everyoneAdmin = false
     private val adminIds = mutableSetOf<String>()
@@ -821,17 +822,14 @@ class RoomActivity : AppCompatActivity() {
                 ((System.currentTimeMillis() - actionTs) / 1000.0).coerceAtLeast(0.0)
             } else 0.0
             acceptLocalEvents = false
+            showRemoteNotice(snapshot, by, actionTs)
             loadVideo(url, position + elapsed, playing)
             playerContainer.postDelayed({ acceptLocalEvents = true }, 12000)
             return
         }
 
         if (by == myDeviceId()) return
-        val skip = snapshot.child("skip").getValue(String::class.java)
-        if (!skip.isNullOrBlank() && actionTs > lastSkipTs) {
-            lastSkipTs = actionTs
-            flash(skip)
-        }
+        showRemoteNotice(snapshot, by, actionTs)
         if (actionTs <= lastAppliedTs) return
         lastAppliedTs = actionTs
         val rawElapsed = if (playing && actionTs > 0) {
@@ -897,7 +895,7 @@ class RoomActivity : AppCompatActivity() {
         db.child("rooms").child(code).child("clock").setValue(mapOf("position" to position, "at" to at))
     }
 
-    private fun pushState(position: Double, playing: Boolean, skip: String? = null) {
+    private fun pushState(position: Double, playing: Boolean, notice: String? = null) {
         if (applyingRemote) return
         val code = currentRoomCode ?: return
         val url = loadedUrl ?: return
@@ -910,8 +908,17 @@ class RoomActivity : AppCompatActivity() {
             "playing" to playing,
             "actionTs" to ts,
             "by" to myDeviceId(),
-            "skip" to (skip ?: "")
+            "notice" to (notice ?: ""),
+            "skip" to ""
         ))
+    }
+
+    private fun showRemoteNotice(snapshot: DataSnapshot, by: String?, actionTs: Long) {
+        if (by == myDeviceId()) return
+        val notice = snapshot.child("notice").getValue(String::class.java)
+        if (notice.isNullOrBlank() || actionTs <= lastNoticeTs) return
+        lastNoticeTs = actionTs
+        flash(notice)
     }
 
     private fun applyRemote(position: Double, playing: Boolean) {
@@ -941,8 +948,9 @@ class RoomActivity : AppCompatActivity() {
             clockPosition = t
             clockAt = System.currentTimeMillis()
             publishClock(t)
-            pushState(t, true, if (deltaSec > 0) "+10" else "-10")
-            flash(if (deltaSec > 0) "+10" else "-10")
+            val notice = if (deltaSec > 0) "+10 by ${myName()}" else "-10 by ${myName()}"
+            pushState(t, true, notice)
+            flash(notice)
         }
     }
 
@@ -957,19 +965,21 @@ class RoomActivity : AppCompatActivity() {
             clockPosition = target
             clockAt = System.currentTimeMillis()
             publishClock(target)
-            pushState(target, exoPlayer?.playWhenReady == true, if (deltaSec > 0) "+10" else "-10")
+            val notice = if (deltaSec > 0) "+10 by ${myName()}" else "-10 by ${myName()}"
+            pushState(target, exoPlayer?.playWhenReady == true, notice)
             applyingRemote = true
             exoPlayer?.seekTo((target * 1000).toLong())
             playerContainer.postDelayed({ applyingRemote = false }, 400)
-            flash(if (deltaSec > 0) "+10" else "-10")
+            flash(notice)
         }
     }
 
     private fun flash(text: String) {
         seekHint.text = text
         seekHint.visibility = View.VISIBLE
+        seekHint.bringToFront()
         seekHint.removeCallbacks(hideHint)
-        seekHint.postDelayed(hideHint, 700)
+        seekHint.postDelayed(hideHint, 1800)
     }
 
     private fun sendMessage() {
@@ -1265,7 +1275,8 @@ class RoomActivity : AppCompatActivity() {
         updateQueueText()
         syncQueue()
         syncHistory()
-        loadAndSync(next)
+        if (fromUser) loadAndSync(next, "${myName()} changed the next video")
+        else loadAndSync(next)
         refreshNotification()
     }
 
@@ -1280,7 +1291,7 @@ class RoomActivity : AppCompatActivity() {
         updateQueueText()
         syncQueue()
         syncHistory()
-        loadAndSync(previous)
+        loadAndSync(previous, "${myName()} changed the previous video")
         refreshNotification()
     }
 
@@ -1372,19 +1383,25 @@ class RoomActivity : AppCompatActivity() {
         ytPlayCover.visibility = if (youtubeMode && !captionsOn) View.GONE else ytPlayCover.visibility
     }
 
-    private fun loadAndSync(url: String) {
+    private fun loadAndSync(url: String, notice: String? = null) {
         val code = currentRoomCode ?: return
         loadedUrl = url
         acceptLocalEvents = false
         lastBy = myDeviceId()
         val ts = System.currentTimeMillis()
         lastAppliedTs = ts
+        if (!notice.isNullOrBlank()) {
+            lastNoticeTs = ts
+            flash(notice)
+        }
         db.child("rooms").child(code).child("player").setValue(mapOf(
             "url" to url,
             "position" to 0.0,
             "playing" to true,
             "actionTs" to ts,
-            "by" to myDeviceId()
+            "by" to myDeviceId(),
+            "notice" to (notice ?: ""),
+            "skip" to ""
         ))
         loadVideo(url, 0.0, true)
         playerContainer.postDelayed({ acceptLocalEvents = true }, 12000)
@@ -1798,7 +1815,9 @@ class RoomActivity : AppCompatActivity() {
             userPaused = playingNow
             exoPlayer?.playWhenReady = !playingNow
             if (!playingNow) sawPlayback = true
-            pushState(pos, !playingNow)
+            val notice = if (playingNow) "${myName()} paused the video" else "${myName()} played the video"
+            pushState(pos, !playingNow, notice)
+            flash(notice)
             playPauseBtn.text = if (playingNow) "Play" else "Pause"
         } else if (youtubeMode) {
             val willPause = playPauseBtn.text == "Pause"
@@ -1815,7 +1834,9 @@ class RoomActivity : AppCompatActivity() {
                 val playing = parts.getOrNull(1) == "1"
                 userPaused = !playing
                 if (playing) sawPlayback = true
-                pushState(t, playing)
+                val notice = if (playing) "${myName()} played the video" else "${myName()} paused the video"
+                pushState(t, playing, notice)
+                flash(notice)
                 playPauseBtn.text = if (playing) "Pause" else "Play"
             }
         }
