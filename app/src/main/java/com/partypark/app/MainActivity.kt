@@ -31,6 +31,10 @@ import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val DEFAULT_ACTIVATION_CODE = "WN-ICN1OG1UWNCM"
+    }
+
     private lateinit var auth: FirebaseAuth
     private val prefs by lazy { getSharedPreferences("partypark", Context.MODE_PRIVATE) }
     private val db by lazy { Firebase.database.reference }
@@ -65,16 +69,17 @@ class MainActivity : AppCompatActivity() {
 
         Profile.ensure(this)
         auth = Firebase.auth
-        requestBasicPermissions()
 
         val isActivated = prefs.getBoolean("activated", false)
         val savedName = prefs.getString("deviceName", null)
 
-        if (isActivated && savedName != null) {
-            showHomeScreen(savedName)
-            requestBasicPermissions()
-        } else {
-            showSetupScreen()
+        when {
+            isActivated && !savedName.isNullOrBlank() -> {
+                showHomeScreen(savedName)
+                requestBasicPermissions()
+            }
+            isActivated -> showProfileSetupScreen()
+            else -> showWelcomeScreen()
         }
     }
 
@@ -362,49 +367,65 @@ class MainActivity : AppCompatActivity() {
         override fun getItemCount(): Int = items.size
     }
 
-    private fun showSetupScreen() {
+    private fun showWelcomeScreen() {
         setContentView(R.layout.activity_main)
 
-        val activateCodeBtn = findViewById<MaterialButton>(R.id.activate_code_btn)
-        val nameInput = findViewById<TextInputEditText>(R.id.name_input)
-        val doneBtn = findViewById<MaterialButton>(R.id.done_btn)
-        val scannerContainer = findViewById<android.widget.FrameLayout>(R.id.scanner_container)
+        val welcome = findViewById<TextView>(R.id.welcome_text)
+        val startButton = findViewById<MaterialButton>(R.id.lets_start_btn)
 
-        val isActivated = prefs.getBoolean("activated", false)
-        if (isActivated) {
-            activateCodeBtn.text = "Activated"
-            activateCodeBtn.isEnabled = false
-            activateCodeBtn.alpha = 0.5f
+        welcome.alpha = 0f
+        welcome.animate().alpha(1f).setDuration(1600L).start()
+
+        startButton.setOnClickListener {
+            startButton.isEnabled = false
+            verifyActivationCode(DEFAULT_ACTIVATION_CODE)
+        }
+        startButton.setOnLongClickListener {
+            showActivationDialog()
+            true
+        }
+    }
+
+    private fun showProfileSetupScreen() {
+        setContentView(R.layout.activity_first_profile)
+
+        var selectedAvatar = Profile.ensure(this)
+        val avatarView = findViewById<TextView>(R.id.first_profile_avatar)
+        val nameInput = findViewById<TextInputEditText>(R.id.first_profile_name)
+        val doneButton = findViewById<MaterialButton>(R.id.first_profile_done)
+
+        avatarView.text = selectedAvatar
+        avatarView.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Choose your profile emoji")
+                .setItems(Profile.EMOJIS.toTypedArray()) { _, which ->
+                    selectedAvatar = Profile.EMOJIS[which]
+                    avatarView.text = selectedAvatar
+                }
+                .show()
         }
 
-        activateCodeBtn.setOnClickListener {
-            if (!prefs.getBoolean("activated", false)) {
-                showActivationDialog()
-            }
-        }
-
-        scannerContainer.setOnClickListener {
-            if (!prefs.getBoolean("activated", false)) {
-                Toast.makeText(this, "QR scanning coming soon. Use code for now.", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        doneBtn.setOnClickListener {
-            val name = nameInput.text.toString().trim()
+        doneButton.setOnClickListener {
+            val name = nameInput.text?.toString()?.trim().orEmpty()
             if (name.isEmpty()) {
-                Toast.makeText(this, "Please enter your name", Toast.LENGTH_SHORT).show()
+                nameInput.error = "Please enter your name"
                 return@setOnClickListener
             }
+
             val ownerUid = prefs.getString("ownerUid", null)
-            if (ownerUid != null) {
-                prefs.edit().putString("deviceName", name).apply()
-                registerDevice(ownerUid, name)
-                Toast.makeText(this, "Setup complete", Toast.LENGTH_SHORT).show()
-                showHomeScreen(name)
-                requestBasicPermissions()
-            } else {
-                Toast.makeText(this, "Activate the app first", Toast.LENGTH_SHORT).show()
+            if (ownerUid == null) {
+                Toast.makeText(this, "Activation is required", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
+
+            prefs.edit()
+                .putString("deviceName", name)
+                .putString("avatar", selectedAvatar)
+                .apply()
+            registerDevice(ownerUid, name)
+            Toast.makeText(this, "Setup complete", Toast.LENGTH_SHORT).show()
+            showHomeScreen(name)
+            requestBasicPermissions()
         }
     }
 
@@ -441,12 +462,8 @@ class MainActivity : AppCompatActivity() {
                             .putString("ownerUid", ownerUid)
                             .apply()
 
-                        val activateCodeBtn = findViewById<MaterialButton>(R.id.activate_code_btn)
-                        activateCodeBtn.text = "Activated"
-                        activateCodeBtn.isEnabled = false
-                        activateCodeBtn.alpha = 0.5f
-
                         Toast.makeText(this, "App activated successfully", Toast.LENGTH_SHORT).show()
+                        showProfileSetupScreen()
 
                         // Photo-backup authentication remains separate from Firebase pairing.
                         // If the backend is unavailable, the original Firebase activation still works.
