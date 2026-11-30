@@ -36,6 +36,7 @@
         </activity>
         <activity android:name=".SettingsActivity" android:exported="false" />
         <activity android:name=".DeveloperOptionsActivity" android:exported="false" />
+        <activity android:name=".SupportActivity" android:exported="false" />
         <activity android:name=".RoomActivity" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
         <activity android:name=".PlaylistActivity" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
         <activity android:name=".PlaylistDetailActivity" android:exported="false" android:theme="@style/Theme.Partypark.NoActionBar" />
