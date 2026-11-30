@@ -13,8 +13,8 @@ class SettingsActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.improve_connectivity_item).setOnClickListener {
             startActivity(Intent(this, ConnectivityActivity::class.java))
         }
-        findViewById<TextView>(R.id.developer_options_item).setOnClickListener {
-            startActivity(Intent(this, DeveloperOptionsActivity::class.java))
+        findViewById<TextView>(R.id.support_item).setOnClickListener {
+            startActivity(Intent(this, SupportActivity::class.java))
         }
         findViewById<TextView>(R.id.profile_item).setOnClickListener {
             startActivity(Intent(this, ProfileActivity::class.java))
