@@ -293,8 +293,21 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun wipeRoomContent(code: String) {
+        db.child("rooms").child(code).child("messages").removeValue()
+        db.child("rooms").child(code).child("queue").removeValue()
+        db.child("rooms").child(code).child("history").removeValue()
+        db.child("rooms").child(code).child("player").setValue(mapOf(
+            "url" to "", "position" to 0.0, "playing" to false,
+            "actionTs" to System.currentTimeMillis(), "skip" to ""
+        ))
+    }
+
     private fun openRoom(code: String) {
-        startActivity(Intent(this, RoomActivity::class.java).putExtra("room_code", code))
+        RoomLock.ask(this, code) { wipe ->
+            startActivity(Intent(this, RoomActivity::class.java)
+                .putExtra("room_code", code).putExtra("wipe_room", wipe))
+        }
     }
 
     private fun joinedRooms(): MutableList<String> {
@@ -352,14 +365,16 @@ class MainActivity : AppCompatActivity() {
             holder.itemView.setOnClickListener { onOpen(entry) }
             holder.more.setOnClickListener { anchor ->
                 PopupMenu(this@MainActivity, anchor).apply {
-                    menu.add("Open room").setOnMenuItemClickListener {
-                        onOpen(entry)
+                    val label = if (RoomLock.isLocked(this@MainActivity, entry.code)) "Remove lock" else "Room lock"
+                    menu.add(label).setOnMenuItemClickListener {
+                        if (label == "Room lock") RoomLock.showSettings(this@MainActivity, entry.code)
+                        else RoomLock.confirmRemove(this@MainActivity, entry.code) { wipe ->
+                            if (wipe) wipeRoomContent(entry.code)
+                        }
                         true
                     }
-                    menu.add("Delete room").setOnMenuItemClickListener {
-                        onDelete(entry)
-                        true
-                    }
+                    menu.add("Open room").setOnMenuItemClickListener { onOpen(entry); true }
+                    menu.add("Delete room").setOnMenuItemClickListener { onDelete(entry); true }
                 }.show()
             }
         }

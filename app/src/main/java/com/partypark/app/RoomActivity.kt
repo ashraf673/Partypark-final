@@ -112,6 +112,12 @@ class RoomActivity : AppCompatActivity() {
     private val slowNames = mutableListOf<String>()
     private lateinit var bufferSpinner: ProgressBar
     private lateinit var bufferCaution: ImageView
+    private lateinit var videoTitle: TextView
+    private val hideOverlay = Runnable {
+        overlayHidden = true
+        if (::fsChat.isInitialized) fsChat.visibility = View.GONE
+    }
+    private var wipeRoom = false
     private lateinit var bgToggle: TextView
     private lateinit var queueText: TextView
     private lateinit var ytPlayCover: View
@@ -178,6 +184,7 @@ class RoomActivity : AppCompatActivity() {
                 if (fullscreen && fsChat.visibility == View.VISIBLE && e.x > gestureLayer.width * 0.45f) {
                     overlayHidden = true
                     fsChat.visibility = View.GONE
+                    playerContainer.removeCallbacks(hideOverlay)
                     return true
                 }
                 togglePlayerControls()
@@ -222,9 +229,12 @@ class RoomActivity : AppCompatActivity() {
         chatList.adapter = chatAdapter
 
         roomAdapter = RoomListAdapter(roomItems, { entry ->
-            joinRoom(entry.code)
-        }, { entry ->
-            confirmDelete(entry)
+            RoomLock.ask(this, entry.code) { wipe ->
+                wipeRoom = wipe
+                joinRoom(entry.code)
+            }
+        }, { entry, anchor ->
+            showRoomCardMenu(entry, anchor)
         })
         roomsList.layoutManager = LinearLayoutManager(this)
         roomsList.adapter = roomAdapter
@@ -247,6 +257,7 @@ class RoomActivity : AppCompatActivity() {
         bufferSpinner = findViewById(R.id.buffer_spinner)
         bufferCaution = findViewById(R.id.buffer_caution)
         bufferCaution.setOnClickListener { showSlowMembers() }
+        videoTitle = findViewById(R.id.video_title)
         findViewById<ImageView>(R.id.fullscreen_btn).setOnClickListener { toggleManualFullscreen() }
         findViewById<ImageView>(R.id.prev_btn).setOnClickListener { playPrevious() }
         findViewById<ImageView>(R.id.next_btn).setOnClickListener { playNextFromQueue(fromUser = true) }
@@ -287,6 +298,7 @@ class RoomActivity : AppCompatActivity() {
         playerContainer.post(progressTick)
 
         val openCode = intent.getStringExtra("room_code")
+        wipeRoom = intent.getBooleanExtra("wipe_room", false)
         if (!openCode.isNullOrBlank()) {
             lobbyLayout.visibility = View.GONE
             roomLayout.visibility = View.VISIBLE
@@ -597,7 +609,7 @@ class RoomActivity : AppCompatActivity() {
                     val wasOnline = member.child("online").getValue(Boolean::class.java) == true
                     db.child("rooms").child(code).child("members").child(myDeviceId())
                         .setValue(mapOf("name" to myName, "online" to true, "avatar" to Profile.avatar(this)))
-                    if (!wasOnline) postJoin(code, myName)
+                    if (!wasOnline && !wipeRoom) postJoin(code, myName)
                     enterRoom(code, name)
                 }
         }
@@ -615,6 +627,7 @@ class RoomActivity : AppCompatActivity() {
         loadedUrl = null
         lastAppliedTs = 0L
         hidePlayerControls()
+        showPlayerBox(false)
         overlayMessages.clear()
         overlayHidden = true
         overlayArmed = false
@@ -625,6 +638,10 @@ class RoomActivity : AppCompatActivity() {
         playerContainer.postDelayed(armOverlay, 1200)
         listenToRoom(code)
         applyOrientation()
+        if (wipeRoom) {
+            wipeRoom = false
+            playerContainer.post { clearRoomQuietly() }
+        }
     }
 
     private fun listenToRoom(code: String) {
@@ -784,7 +801,13 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun onPlayerSnapshot(snapshot: DataSnapshot) {
-        val url = snapshot.child("url").getValue(String::class.java) ?: return
+        val url = snapshot.child("url").getValue(String::class.java)
+        if (url.isNullOrBlank()) {
+            if (loadedUrl != null || playerContainer.visibility == View.VISIBLE) stopLocalVideo()
+            showPlayerBox(false)
+            return
+        }
+        showPlayerBox(true)
         val position = numberOf(snapshot, "position")
         val playing = snapshot.child("playing").getValue(Boolean::class.java) ?: true
         val actionTs = longOf(snapshot, "actionTs")
@@ -975,19 +998,142 @@ class RoomActivity : AppCompatActivity() {
     private fun showRoomMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menu.add("Settings")
-        popup.menu.add("Full screen")
+        popup.menu.add("Clear chat")
+        popup.menu.add("Clear video")
+        popup.menu.add("Clear room")
         popup.menu.add("Share")
         popup.menu.add("Leave")
         popup.setOnMenuItemClickListener { item ->
             when (item.title.toString()) {
                 "Settings" -> showRoomSettings()
-                "Full screen" -> toggleManualFullscreen()
+                "Clear chat" -> confirmClear("Clear chat", "Remove every message in this room?") { clearChat() }
+                "Clear video" -> confirmClear("Clear video", "Remove the video from this room?") { clearVideo() }
+                "Clear room" -> confirmClear("Clear room", "Remove the video and every message?") {
+                    clearVideo()
+                    clearChat()
+                }
                 "Share" -> shareRoom()
                 "Leave" -> leaveRoom()
             }
             true
         }
         popup.show()
+    }
+
+    private fun confirmClear(title: String, message: String, onYes: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("Clear") { _, _ -> onYes() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun clearChat() {
+        val code = currentRoomCode ?: return
+        db.child("rooms").child(code).child("messages").removeValue()
+        messages.clear()
+        overlayMessages.clear()
+        chatAdapter.notifyDataSetChanged()
+        renderOverlay()
+    }
+
+    private fun clearVideo() {
+        val code = currentRoomCode ?: return
+        db.child("rooms").child(code).child("player").setValue(mapOf(
+            "url" to "",
+            "position" to 0.0,
+            "playing" to false,
+            "actionTs" to System.currentTimeMillis(),
+            "by" to myDeviceId(),
+            "skip" to ""
+        ))
+        db.child("rooms").child(code).child("queue").removeValue()
+        db.child("rooms").child(code).child("history").removeValue()
+        stopLocalVideo()
+        showPlayerBox(false)
+    }
+
+    private fun stopLocalVideo() {
+        loadedUrl = null
+        youtubeMode = false
+        sawPlayback = false
+        localBuffering = false
+        reportedBuffer = false
+        videoQueue.clear()
+        playHistory.clear()
+        updateQueueText()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+        if (::playerWebView.isInitialized) playerWebView.loadUrl("about:blank")
+        playerView?.visibility = View.GONE
+        hidePlayerControls()
+        if (::bufferSpinner.isInitialized) bufferSpinner.visibility = View.GONE
+    }
+
+    private fun showPlayerBox(show: Boolean) {
+        if (!::playerContainer.isInitialized) return
+        if (!show && fullscreen) {
+            forcedFullscreen = false
+            holdChrome = true
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            setWatchFullscreen(false)
+        }
+        playerContainer.visibility = if (show) View.VISIBLE else View.GONE
+        val queue = findViewById<View>(R.id.queue_text)
+        queue.visibility = if (show && !fullscreen) View.VISIBLE else View.GONE
+    }
+
+    private fun showRoomCardMenu(entry: RoomEntry, anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        val label = if (RoomLock.isLocked(this, entry.code)) "Remove lock" else "Room lock"
+        popup.menu.add(label)
+        popup.menu.add("Delete")
+        popup.setOnMenuItemClickListener { item ->
+            when (item.title.toString()) {
+                "Room lock" -> RoomLock.showSettings(this, entry.code)
+                "Remove lock" -> RoomLock.confirmRemove(this, entry.code) { wipe ->
+                    if (wipe) wipeRoomContent(entry.code)
+                }
+                "Delete" -> confirmDelete(entry)
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun wipeRoomContent(code: String) {
+        db.child("rooms").child(code).child("messages").removeValue()
+        db.child("rooms").child(code).child("queue").removeValue()
+        db.child("rooms").child(code).child("history").removeValue()
+        db.child("rooms").child(code).child("player").setValue(mapOf(
+            "url" to "",
+            "position" to 0.0,
+            "playing" to false,
+            "actionTs" to System.currentTimeMillis(),
+            "by" to myDeviceId(),
+            "skip" to ""
+        ))
+    }
+
+    private fun clearRoomQuietly() {
+        clearVideo()
+        clearChat()
+    }
+
+    private fun rememberTitle(url: String) {
+        val known = titles[url]
+        if (!known.isNullOrBlank()) {
+            if (::videoTitle.isInitialized && controlsVisible) videoTitle.text = known
+            return
+        }
+        Thread {
+            val found = VideoTitles.lookup(url) ?: return@Thread
+            titles[url] = found
+            runOnUiThread {
+                if (!isDestroyed && ::videoTitle.isInitialized && controlsVisible) videoTitle.text = found
+            }
+        }.start()
     }
 
     private fun showMediaSources(replace: Boolean) {
@@ -1245,6 +1391,8 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun loadVideo(url: String, startSec: Double, playing: Boolean) {
+        showPlayerBox(true)
+        rememberTitle(url)
         playerPlaceholder.visibility = View.GONE
         driveFallbackId = null
         youtubeMode = false
@@ -1458,7 +1606,7 @@ class RoomActivity : AppCompatActivity() {
         val inRoom = roomLayout.visibility == View.VISIBLE
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (!landscape && !forcedFullscreen) holdChrome = false
-        setWatchFullscreen(inRoom && !holdChrome && (landscape || forcedFullscreen))
+        setWatchFullscreen(inRoom && !loadedUrl.isNullOrBlank() && !holdChrome && (landscape || forcedFullscreen))
     }
 
     private fun toggleManualFullscreen() {
@@ -1614,10 +1762,13 @@ class RoomActivity : AppCompatActivity() {
         controlsVisible = true
         playerControls.visibility = View.VISIBLE
         playerSettings.visibility = View.VISIBLE
+        videoTitle.text = displayTitle()
+        videoTitle.visibility = View.VISIBLE
         refreshCaution()
         playerControls.bringToFront()
         playerSettings.bringToFront()
         bufferCaution.bringToFront()
+        videoTitle.bringToFront()
         refreshProgress()
         scheduleHideControls()
     }
@@ -1629,6 +1780,7 @@ class RoomActivity : AppCompatActivity() {
             playerControls.visibility = View.GONE
         }
         if (::playerSettings.isInitialized) playerSettings.visibility = View.GONE
+        if (::videoTitle.isInitialized) videoTitle.visibility = View.GONE
         refreshCaution()
     }
 
@@ -1675,7 +1827,7 @@ class RoomActivity : AppCompatActivity() {
         val code = currentRoomCode ?: return
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, "Join my Watch Together room: $code")
+            putExtra(Intent.EXTRA_TEXT, code)
         }
         startActivity(Intent.createChooser(intent, "Share room"))
     }
@@ -2169,6 +2321,8 @@ class RoomActivity : AppCompatActivity() {
             overlayMessages.add(msg)
             while (overlayMessages.size > 6) overlayMessages.removeAt(0)
             renderOverlay()
+            playerContainer.removeCallbacks(hideOverlay)
+            playerContainer.postDelayed(hideOverlay, 4000)
         }
     }
 
@@ -2404,7 +2558,7 @@ class ChatAdapter(
 class RoomListAdapter(
     private val items: List<RoomEntry>,
     private val onOpen: (RoomEntry) -> Unit,
-    private val onDelete: (RoomEntry) -> Unit
+    private val onMore: (RoomEntry, View) -> Unit
 ) : RecyclerView.Adapter<RoomListAdapter.VH>() {
 
     class VH(view: View) : RecyclerView.ViewHolder(view) {
@@ -2424,7 +2578,7 @@ class RoomListAdapter(
         holder.name.text = item.name
         holder.code.text = item.code
         holder.itemView.setOnClickListener { onOpen(item) }
-        holder.more.setOnClickListener { onDelete(item) }
+        holder.more.setOnClickListener { onMore(item, holder.more) }
     }
 
     override fun getItemCount() = items.size
