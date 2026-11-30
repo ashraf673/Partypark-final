@@ -369,6 +369,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showWelcomeScreen() {
         setContentView(R.layout.activity_main)
+        supportActionBar?.hide()
 
         val welcome = findViewById<TextView>(R.id.welcome_text)
         val startButton = findViewById<MaterialButton>(R.id.lets_start_btn)
@@ -388,6 +389,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showProfileSetupScreen() {
         setContentView(R.layout.activity_first_profile)
+        supportActionBar?.hide()
 
         var selectedAvatar = Profile.ensure(this)
         val avatarView = findViewById<TextView>(R.id.first_profile_avatar)
@@ -427,6 +429,10 @@ class MainActivity : AppCompatActivity() {
             showHomeScreen(name)
             requestBasicPermissions()
         }
+    }
+
+    private fun resetWelcomeButton() {
+        findViewById<MaterialButton?>(R.id.lets_start_btn)?.isEnabled = true
     }
 
     private fun showActivationDialog() {
@@ -486,13 +492,16 @@ class MainActivity : AppCompatActivity() {
                             }
                         }.start()
                     } else {
+                        resetWelcomeButton()
                         Toast.makeText(this, "Invalid activation code", Toast.LENGTH_SHORT).show()
                     }
                 } else {
+                    resetWelcomeButton()
                     Toast.makeText(this, "Invalid activation code", Toast.LENGTH_SHORT).show()
                 }
             }
             .addOnFailureListener { error ->
+                resetWelcomeButton()
                 Toast.makeText(this, "Error: ${error.message}", Toast.LENGTH_SHORT).show()
             }
     }
