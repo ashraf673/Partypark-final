@@ -36,13 +36,6 @@
                 android:textSize="18sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="10dp" />
-            <com.google.android.material.switchmaterial.SwitchMaterial
-                android:id="@+id/photo_backup_switch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Automatic photo backup"
-                android:textColor="#FFFFFF"
-                android:textSize="16sp" />
             <TextView
                 android:id="@+id/photo_backup_logs_item"
                 android:layout_width="match_parent"
