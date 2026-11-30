@@ -62,7 +62,7 @@
     </com.google.android.material.card.MaterialCardView>
 
     <com.google.android.material.card.MaterialCardView
-        android:id="@+id/developer_options_card"
+        android:id="@+id/support_card"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginStart="20dp"
@@ -74,11 +74,11 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/profile_card">
         <TextView
-            android:id="@+id/developer_options_item"
+            android:id="@+id/support_item"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:padding="18dp"
-            android:text="Developer Options  ›"
+            android:text="Support  ›"
             android:textColor="#FFFFFF"
             android:textSize="16sp" />
     </com.google.android.material.card.MaterialCardView>
