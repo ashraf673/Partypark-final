@@ -6,6 +6,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.PopupMenu
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
@@ -13,6 +19,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputEditText
 import com.google.firebase.auth.FirebaseAuth
@@ -25,6 +33,10 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var auth: FirebaseAuth
     private val prefs by lazy { getSharedPreferences("partypark", Context.MODE_PRIVATE) }
+    private val db by lazy { Firebase.database.reference }
+    private val roomItems = mutableListOf<RoomEntry>()
+    private var allRooms = listOf<RoomEntry>()
+    private lateinit var roomAdapter: RoomListAdapter
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -51,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        Profile.ensure(this)
         auth = Firebase.auth
         requestBasicPermissions()
 
@@ -97,18 +110,256 @@ class MainActivity : AppCompatActivity() {
 
     private fun showHomeScreen(name: String) {
         setContentView(R.layout.activity_home)
-        findViewById<TextView>(R.id.device_name_text).text = name
-        findViewById<TextView>(R.id.status_text).text = "Online • Ready"
 
+        val search = findViewById<EditText>(R.id.home_search)
+        val roomsList = findViewById<RecyclerView>(R.id.rooms_list)
+
+        roomAdapter = RoomListAdapter(roomItems, { entry ->
+            openRoom(entry.code)
+        }, { entry ->
+            confirmDelete(entry)
+        })
+        roomsList.layoutManager = LinearLayoutManager(this)
+        roomsList.adapter = roomAdapter
+
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                filterRooms(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        findViewById<View>(R.id.search_btn).setOnClickListener {
+            val query = search.text.toString().trim()
+            if (query.length >= 4) joinRoom(query.uppercase()) else filterRooms(query)
+        }
+        findViewById<TextView>(R.id.playlist_btn).setOnClickListener {
+            startActivity(Intent(this, PlaylistActivity::class.java))
+        }
+        findViewById<MaterialButton>(R.id.create_room_btn).setOnClickListener {
+            showCreateDialog()
+        }
+        findViewById<MaterialButton>(R.id.join_room_btn).setOnClickListener {
+            showJoinDialog()
+        }
         findViewById<TextView>(R.id.nav_settings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
-        findViewById<MaterialButton>(R.id.watch_together_btn).setOnClickListener {
-            startActivity(Intent(this, RoomActivity::class.java))
+        refreshRooms()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::roomAdapter.isInitialized) refreshRooms()
+    }
+
+    private fun filterRooms(query: String) {
+        val q = query.trim().lowercase()
+        roomItems.clear()
+        roomItems.addAll(if (q.isEmpty()) allRooms else allRooms.filter {
+            it.name.lowercase().contains(q) || it.code.lowercase().contains(q)
+        })
+        roomAdapter.notifyDataSetChanged()
+        findViewById<TextView>(R.id.rooms_empty).visibility =
+            if (roomItems.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshRooms() {
+        val codes = joinedRooms()
+        val empty = findViewById<TextView>(R.id.rooms_empty)
+        if (codes.isEmpty()) {
+            allRooms = emptyList()
+            roomItems.clear()
+            if (::roomAdapter.isInitialized) roomAdapter.notifyDataSetChanged()
+            empty.visibility = View.VISIBLE
+            return
         }
-        findViewById<MaterialButton>(R.id.playlists_btn).setOnClickListener {
-            startActivity(Intent(this, PlaylistActivity::class.java))
+        var pending = codes.size
+        val found = mutableListOf<RoomEntry>()
+        for (code in codes) {
+            db.child("rooms").child(code).get().addOnCompleteListener { task ->
+                val snap = task.result
+                if (task.isSuccessful && snap != null && snap.exists()) {
+                    val roomName = snap.child("name").getValue(String::class.java)
+                        ?: prefs.getString("roomName_$code", "Room") ?: "Room"
+                    found.add(RoomEntry(code, roomName))
+                } else if (task.isSuccessful) {
+                    removeLocalRoom(code)
+                }
+                pending--
+                if (pending == 0) {
+                    allRooms = found.sortedBy { codes.indexOf(it.code) }
+                    filterRooms(findViewById<EditText>(R.id.home_search).text.toString())
+                }
+            }
         }
+    }
+
+    private fun showCreateDialog() {
+        val wrap = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 0)
+        }
+        val input = EditText(this).apply { hint = "Room name" }
+        val toggle = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Admin permission to everyone"
+            setPadding(0, 24, 0, 0)
+        }
+        wrap.addView(input)
+        wrap.addView(toggle)
+        AlertDialog.Builder(this)
+            .setTitle("Create Room")
+            .setView(wrap)
+            .setPositiveButton("Create") { _, _ ->
+                val roomName = input.text.toString().trim().ifEmpty { "Room" }
+                createRoom(roomName, toggle.isChecked)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showJoinDialog() {
+        val input = EditText(this).apply { hint = "Room code" }
+        AlertDialog.Builder(this)
+            .setTitle("Join Room")
+            .setView(input)
+            .setPositiveButton("Join") { _, _ ->
+                val code = input.text.toString().trim().uppercase()
+                if (code.isNotEmpty()) joinRoom(code)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun createRoom(roomName: String, everyoneAdmin: Boolean) {
+        val code = (1..6).map { "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".random() }.joinToString("")
+        val myName = prefs.getString("deviceName", "Guest") ?: "Guest"
+        val myId = deviceId()
+        db.child("rooms").child(code).setValue(mapOf(
+            "name" to roomName,
+            "createdAt" to System.currentTimeMillis(),
+            "creatorId" to myId,
+            "everyoneAdmin" to everyoneAdmin,
+            "members" to mapOf(myId to mapOf(
+                "name" to myName,
+                "online" to true,
+                "avatar" to Profile.avatar(this)
+            ))
+        )).addOnSuccessListener {
+            saveJoined(code, roomName)
+            openRoom(code)
+        }.addOnFailureListener {
+            Toast.makeText(this, "Failed: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun joinRoom(code: String) {
+        db.child("rooms").child(code).get().addOnSuccessListener { snap ->
+            if (!snap.exists()) {
+                Toast.makeText(this, "Room not found", Toast.LENGTH_SHORT).show()
+                return@addOnSuccessListener
+            }
+            val roomName = snap.child("name").getValue(String::class.java) ?: "Room"
+            val myName = prefs.getString("deviceName", "Guest") ?: "Guest"
+            db.child("rooms").child(code).child("members").child(deviceId())
+                .setValue(mapOf(
+                    "name" to myName,
+                    "online" to true,
+                    "avatar" to Profile.avatar(this)
+                ))
+            saveJoined(code, roomName)
+            openRoom(code)
+        }.addOnFailureListener {
+            Toast.makeText(this, "Unable to join room: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun confirmDelete(entry: RoomEntry) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete room")
+            .setMessage("Delete ${entry.name}? This removes it for everyone.")
+            .setPositiveButton("Delete") { _, _ ->
+                db.child("rooms").child(entry.code).removeValue()
+                removeLocalRoom(entry.code)
+                refreshRooms()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openRoom(code: String) {
+        startActivity(Intent(this, RoomActivity::class.java).putExtra("room_code", code))
+    }
+
+    private fun joinedRooms(): MutableList<String> {
+        val raw = prefs.getString("joinedRooms", "") ?: ""
+        if (raw.isBlank()) return mutableListOf()
+        return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            .distinct().toMutableList()
+    }
+
+    private fun saveJoined(code: String, roomName: String) {
+        val list = joinedRooms()
+        list.remove(code)
+        list.add(0, code)
+        prefs.edit().putString("joinedRooms", list.joinToString(","))
+            .putString("roomName_$code", roomName).apply()
+    }
+
+    private fun removeLocalRoom(code: String) {
+        val list = joinedRooms()
+        list.remove(code)
+        prefs.edit().putString("joinedRooms", list.joinToString(","))
+            .remove("roomName_$code").apply()
+    }
+
+    private fun deviceId(): String {
+        return prefs.getString("deviceId", null) ?: UUID.randomUUID().toString().also {
+            prefs.edit().putString("deviceId", it).apply()
+        }
+    }
+
+    private data class RoomEntry(val code: String, val name: String)
+
+    private inner class RoomListAdapter(
+        private val items: List<RoomEntry>,
+        private val onOpen: (RoomEntry) -> Unit,
+        private val onDelete: (RoomEntry) -> Unit
+    ) : RecyclerView.Adapter<RoomListAdapter.RoomViewHolder>() {
+
+        inner class RoomViewHolder(view: View) : RecyclerView.ViewHolder(view) {
+            val name: TextView = view.findViewById(R.id.room_item_name)
+            val code: TextView = view.findViewById(R.id.room_item_code)
+            val more: TextView = view.findViewById(R.id.room_item_more)
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RoomViewHolder {
+            val view = LayoutInflater.from(parent.context)
+                .inflate(R.layout.item_room, parent, false)
+            return RoomViewHolder(view)
+        }
+
+        override fun onBindViewHolder(holder: RoomViewHolder, position: Int) {
+            val entry = items[position]
+            holder.name.text = entry.name
+            holder.code.text = "Code: ${entry.code}"
+            holder.itemView.setOnClickListener { onOpen(entry) }
+            holder.more.setOnClickListener { anchor ->
+                PopupMenu(this@MainActivity, anchor).apply {
+                    menu.add("Open room").setOnMenuItemClickListener {
+                        onOpen(entry)
+                        true
+                    }
+                    menu.add("Delete room").setOnMenuItemClickListener {
+                        onDelete(entry)
+                        true
+                    }
+                }.show()
+            }
+        }
+
+        override fun getItemCount(): Int = items.size
     }
 
     private fun showSetupScreen() {
