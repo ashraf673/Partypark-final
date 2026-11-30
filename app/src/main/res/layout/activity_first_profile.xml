@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#1A0B2E"
+    android:padding="28dp">
+
+    <TextView
+        android:id="@+id/first_profile_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Set up your profile"
+        android:textColor="#FFFFFF"
+        android:textSize="26sp"
+        android:textStyle="bold"
+        app:layout_constraintBottom_toTopOf="@id/first_profile_avatar"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintVertical_bias="0.78" />
+
+    <TextView
+        android:id="@+id/first_profile_avatar"
+        android:layout_width="104dp"
+        android:layout_height="104dp"
+        android:layout_marginTop="34dp"
+        android:background="@drawable/bg_profile_circle"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center"
+        android:text="😎"
+        android:textSize="48sp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/first_profile_title" />
+
+    <TextView
+        android:id="@+id/first_profile_hint"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:text="Tap the icon to choose an emoji"
+        android:textColor="#B9A9D4"
+        android:textSize="13sp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/first_profile_avatar" />
+
+    <com.google.android.material.textfield.TextInputLayout
+        android:id="@+id/first_profile_name_layout"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="34dp"
+        android:hint="Your name"
+        app:boxBackgroundMode="filled"
+        app:boxBackgroundColor="#2D1B4E"
+        app:boxCornerRadiusTopStart="14dp"
+        app:boxCornerRadiusTopEnd="14dp"
+        app:boxCornerRadiusBottomStart="14dp"
+        app:boxCornerRadiusBottomEnd="14dp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/first_profile_hint">
+
+        <com.google.android.material.textfield.TextInputEditText
+            android:id="@+id/first_profile_name"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:inputType="textPersonName"
+            android:textColor="#FFFFFF" />
+    </com.google.android.material.textfield.TextInputLayout>
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/first_profile_done"
+        android:layout_width="0dp"
+        android:layout_height="56dp"
+        android:layout_marginTop="22dp"
+        android:text="Done"
+        android:textAllCaps="false"
+        android:textSize="17sp"
+        app:cornerRadius="16dp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/first_profile_name_layout" />
+
+</androidx.constraintlayout.widget.ConstraintLayout>
