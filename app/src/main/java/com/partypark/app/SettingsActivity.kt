@@ -16,6 +16,9 @@ class SettingsActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.developer_options_item).setOnClickListener {
             startActivity(Intent(this, DeveloperOptionsActivity::class.java))
         }
+        findViewById<TextView>(R.id.profile_item).setOnClickListener {
+            startActivity(Intent(this, ProfileActivity::class.java))
+        }
         findViewById<TextView>(R.id.nav_home).setOnClickListener { finish() }
     }
 }

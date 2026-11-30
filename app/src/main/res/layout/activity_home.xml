@@ -55,6 +55,39 @@
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 
+
+    <LinearLayout
+        android:id="@+id/watch_together_actions"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:orientation="horizontal"
+        app:layout_constraintTop_toBottomOf="@id/status_card"
+        app:layout_constraintBottom_toTopOf="@id/bottom_nav"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/watch_together_btn"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginEnd="6dp"
+            android:text="Watch Together"
+            android:minHeight="52dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/playlists_btn"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="6dp"
+            android:text="Playlists"
+            android:minHeight="52dp" />
+    </LinearLayout>
+
     <LinearLayout
         android:id="@+id/bottom_nav"
         android:layout_width="0dp"

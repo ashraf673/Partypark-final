@@ -103,6 +103,12 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.nav_settings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
+        findViewById<MaterialButton>(R.id.watch_together_btn).setOnClickListener {
+            startActivity(Intent(this, RoomActivity::class.java))
+        }
+        findViewById<MaterialButton>(R.id.playlists_btn).setOnClickListener {
+            startActivity(Intent(this, PlaylistActivity::class.java))
+        }
     }
 
     private fun showSetupScreen() {
