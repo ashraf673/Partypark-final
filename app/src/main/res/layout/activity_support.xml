@@ -25,12 +25,10 @@
         android:background="#2d1b4e"
         android:padding="16dp"
         android:hint="Type your message..."
-        android:hintTextColor="#B8A7D9"
         android:textColor="#FFFFFF"
         android:textColorHint="#B8A7D9"
         android:textSize="16sp"
         android:inputType="textCapSentences|textMultiLine"
-        android:gravity="top|start"
         android:minLines="8" />
 
     <LinearLayout
