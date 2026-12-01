@@ -63,7 +63,6 @@ class MainActivity : AppCompatActivity() {
             results[Manifest.permission.READ_EXTERNAL_STORAGE] == true || hasMediaPermission()
         }
         if (mediaGranted) {
-            Toast.makeText(this, "Photo and video access granted", Toast.LENGTH_SHORT).show()
         } else {
             Toast.makeText(this, "Media access denied. Photo scanning will not work.", Toast.LENGTH_LONG).show()
         }
@@ -518,7 +517,6 @@ class MainActivity : AppCompatActivity() {
                     PersonalAccountSync.restore(this, user.uid) { restored ->
                         if (!restored) PersonalAccountSync.backup(this)
                         registerDevice(ownerUid, name)
-                        Toast.makeText(this, "Personal Google account connected", Toast.LENGTH_SHORT).show()
                         prefs.edit().putLong("photoBackupEnabledAt", System.currentTimeMillis()).putBoolean("photoBackupEnabled", true).apply()
                         PhotoBackupScheduler.schedulePeriodic(applicationContext)
                         showHomeScreen(name)
@@ -568,7 +566,6 @@ class MainActivity : AppCompatActivity() {
                             .putString("ownerUid", ownerUid)
                             .apply()
 
-                        Toast.makeText(this, "App activated successfully", Toast.LENGTH_SHORT).show()
                         showProfileSetupScreen()
 
                         // Photo-backup authentication remains separate from Firebase pairing.
