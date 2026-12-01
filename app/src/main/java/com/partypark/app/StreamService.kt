@@ -62,6 +62,9 @@ class StreamService : Service() {
     private var signalingRef: com.google.firebase.database.DatabaseReference? = null
     private var commandRef: com.google.firebase.database.DatabaseReference? = null
     private var commandListener: ChildEventListener? = null
+    private var presenceRef: com.google.firebase.database.DatabaseReference? = null
+    private var connectionRef: com.google.firebase.database.DatabaseReference? = null
+    private var connectionListener: ValueEventListener? = null
 
     private val fusedLocationClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private var locationCallback: LocationCallback? = null
@@ -89,12 +92,55 @@ class StreamService : Service() {
         startLocationUpdates()
         syncPhotoBackupObserver()
         listenForCommands()
+        monitorDevicePresence()
         statusHandler.post(statusRunnable)
 
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun monitorDevicePresence() {
+        val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val ownerUid = prefs.getString("ownerUid", null) ?: return
+        val deviceId = prefs.getString("deviceId", null) ?: return
+
+        val device = Firebase.database.reference
+            .child("users").child(ownerUid).child("devices").child(deviceId)
+        presenceRef = device
+        connectionRef = Firebase.database.getReference(".info/connected")
+
+        connectionListener?.let { listener -> connectionRef?.removeEventListener(listener) }
+        connectionListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val connected = snapshot.getValue(Boolean::class.java) == true
+                if (!connected) return
+
+                // Register the offline transition with Firebase before marking this
+                // device online. Firebase applies it if this client disconnects.
+                device.onDisconnect().updateChildren(
+                    mapOf(
+                        "online" to false,
+                        "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
+                    )
+                ).addOnSuccessListener {
+                    device.updateChildren(
+                        mapOf(
+                            "online" to true,
+                            "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
+                        )
+                    )
+                }.addOnFailureListener { error ->
+                    Log.w("Partypark", "Could not register offline presence", error)
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                Log.w("Partypark", "Presence connection listener cancelled", error.toException())
+            }
+        }
+        connectionRef?.addValueEventListener(connectionListener!!)
+    }
 
     private fun syncPhotoBackupObserver() {
         val enabled = getSharedPreferences("partypark", Context.MODE_PRIVATE)
