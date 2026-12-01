@@ -161,7 +161,7 @@ class StreamService : Service() {
                 getSharedPreferences("partypark", Context.MODE_PRIVATE).edit().clear().commit()
                 photoBackupObserver?.stop()
                 photoBackupObserver = null
-                PhotoBackupScheduler.cancel(applicationContext)
+                androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
                 stopSelf()
                 Log.i("Partypark", "Server revoked this device; local data cleared")
             }
