@@ -1,0 +1,51 @@
+{
+  "worker": "partypark-backend",
+  "captured_at": "2026-12-01",
+  "version": 45,
+  "version_id": "fa513dc7-e109-4d22-b029-5925a39f6fb1",
+  "created_on": "2026-11-28T11:15:01.852748Z",
+  "script_etag": "688c677f9b2e37d97db8e471762a89c96efc589913c032f301de64c6f485f405",
+  "bindings": [
+    {
+      "database_id": "e67cd149-336b-4f50-90dd-f1265bfa1d3f",
+      "id": "e67cd149-336b-4f50-90dd-f1265bfa1d3f",
+      "name": "DB",
+      "type": "d1"
+    },
+    {
+      "name": "FIREBASE_WEB_API_KEY",
+      "type": "secret_text"
+    },
+    {
+      "name": "GOOGLE_CLIENT_ID",
+      "type": "secret_text"
+    },
+    {
+      "name": "GOOGLE_CLIENT_SECRET",
+      "type": "secret_text"
+    },
+    {
+      "name": "GOOGLE_REFRESH_TOKEN",
+      "type": "secret_text"
+    }
+  ],
+  "script_runtime": {
+    "compatibility_date": "2026-11-12",
+    "usage_model": "standard"
+  },
+  "settings": {
+    "logpush": false,
+    "tags": null,
+    "tail_consumers": null,
+    "observability": null
+  },
+  "schedules": {
+    "schedules": [
+      {
+        "cron": "17 2 * * *",
+        "created_on": "2026-11-14T01:27:20.909343Z",
+        "modified_on": "2026-11-14T01:27:20.909343Z"
+      }
+    ]
+  }
+}
