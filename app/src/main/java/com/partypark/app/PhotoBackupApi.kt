@@ -19,12 +19,14 @@ internal object PhotoBackupApi {
         token: String? = null,
         body: ByteArray? = null,
         contentType: String = "application/json",
-        contentRange: String? = null
+        contentRange: String? = null,
+        connectTimeoutMs: Int = 30000,
+        readTimeoutMs: Int = 120000
     ): Pair<Int, ByteArray> {
         val connection = (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 30000
-            readTimeout = 120000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             doInput = true
             if (token != null) setRequestProperty("Authorization", "Bearer $token")
             if (body != null) {
@@ -62,7 +64,9 @@ internal object PhotoBackupApi {
         val (status, bytes) = request(
             "/v1/devices/${java.net.URLEncoder.encode(deviceId, "UTF-8")}/status",
             "GET",
-            deviceToken
+            deviceToken,
+            connectTimeoutMs = 8000,
+            readTimeoutMs = 8000
         )
         if (status == 401 || status == 404) return false
         if (status !in 200..299) throw IllegalStateException("Device status check failed ($status)")
