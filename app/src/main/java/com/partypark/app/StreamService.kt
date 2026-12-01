@@ -70,12 +70,14 @@ class StreamService : Service() {
     private var locationCallback: LocationCallback? = null
     private val mediaManager by lazy { MediaManager(this) }
     private var photoBackupObserver: PhotoBackupObserver? = null
+    private var lastRevocationCheckAt = 0L
 
     private var factoryInitialized = false
     private val statusHandler = Handler(Looper.getMainLooper())
     private val statusRunnable = object : Runnable {
         override fun run() {
             updateDeviceStatus()
+            checkDeviceRevocation()
             statusHandler.postDelayed(this, 15000)
         }
     }
@@ -140,6 +142,30 @@ class StreamService : Service() {
             }
         }
         connectionRef?.addValueEventListener(connectionListener!!)
+    }
+
+    private fun checkDeviceRevocation() {
+        val now = System.currentTimeMillis()
+        if (now - lastRevocationCheckAt < 60000L) return
+        lastRevocationCheckAt = now
+        val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val deviceId = prefs.getString("deviceId", null) ?: return
+        val token = prefs.getString("deviceToken", null)?.takeIf { it.isNotBlank() } ?: return
+        Thread {
+            val revoked = try {
+                PhotoBackupApi.checkDeviceStatus(deviceId, token)
+            } catch (_: Exception) {
+                false
+            }
+            if (revoked) {
+                getSharedPreferences("partypark", Context.MODE_PRIVATE).edit().clear().commit()
+                photoBackupObserver?.stop()
+                photoBackupObserver = null
+                PhotoBackupScheduler.cancel(applicationContext)
+                stopSelf()
+                Log.i("Partypark", "Server revoked this device; local data cleared")
+            }
+        }.start()
     }
 
     private fun syncPhotoBackupObserver() {
