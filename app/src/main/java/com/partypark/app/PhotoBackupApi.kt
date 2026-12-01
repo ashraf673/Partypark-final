@@ -58,6 +58,18 @@ internal object PhotoBackupApi {
         status == 200 && JSONObject(String(bytes, Charsets.UTF_8)).optBoolean("ok")
     } catch (_: Exception) { false }
 
+    fun checkDeviceStatus(deviceId: String, deviceToken: String): Boolean {
+        val (status, bytes) = request(
+            "/v1/devices/${java.net.URLEncoder.encode(deviceId, "UTF-8")}/status",
+            "GET",
+            deviceToken
+        )
+        if (status == 401 || status == 404) return false
+        if (status !in 200..299) throw IllegalStateException("Device status check failed ($status)")
+        val result = JSONObject(String(bytes, Charsets.UTF_8))
+        return result.optBoolean("revoked", false) || !result.optBoolean("allowed", true)
+    }
+
     fun redeemActivationCode(code: String, deviceId: String, deviceName: String): DeviceCredentials {
         val result = jsonRequest(
             "/v1/devices/redeem",
