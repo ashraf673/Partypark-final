@@ -373,6 +373,7 @@ class MainActivity : AppCompatActivity() {
         list.add(0, code)
         prefs.edit().putString("joinedRooms", list.joinToString(","))
             .putString("roomName_$code", roomName).apply()
+        if (prefs.getString("personalUid", null) != null) PersonalAccountSync.backup(this)
     }
 
     private fun removeLocalRoom(code: String) {

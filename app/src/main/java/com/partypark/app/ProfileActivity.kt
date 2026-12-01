@@ -37,6 +37,7 @@ class ProfileActivity : AppCompatActivity() {
             val name = nameInput.text.toString().trim().ifEmpty { "Guest" }
             prefs.edit().putString("deviceName", name).putString("avatar", avatar).apply()
             Profile.pushToJoinedRooms(this)
+            if (prefs.getString("personalUid", null) != null) PersonalAccountSync.backup(this)
             Toast.makeText(this, "Profile saved", Toast.LENGTH_SHORT).show()
             finish()
         }
