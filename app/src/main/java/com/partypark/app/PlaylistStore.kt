@@ -47,6 +47,9 @@ object PlaylistStore {
             .edit()
             .putString(KEY, array.toString())
             .apply()
+        if (context.getSharedPreferences("partypark", Context.MODE_PRIVATE).getString("personalUid", null) != null) {
+            PersonalAccountSync.backup(context)
+        }
     }
 
     fun create(context: Context, name: String): UserPlaylist {

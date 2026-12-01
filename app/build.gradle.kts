@@ -18,7 +18,33 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Use one shared debug signing identity in Termux and Codemagic.
+    // Codemagic supplies the uploaded keystore via CM_* environment variables.
+    // Local Termux builds use the existing ~/.android/debug.keystore.
+    signingConfigs {
+        create("sharedDebug") {
+            if (System.getenv("CI") == "true") {
+                storeFile = file(System.getenv("CM_KEYSTORE_PATH")
+                    ?: error("CM_KEYSTORE_PATH is missing. Configure the Partypark keystore in Codemagic."))
+                storePassword = System.getenv("CM_KEYSTORE_PASSWORD")
+                    ?: error("CM_KEYSTORE_PASSWORD is missing.")
+                keyAlias = System.getenv("CM_KEY_ALIAS")
+                    ?: error("CM_KEY_ALIAS is missing.")
+                keyPassword = System.getenv("CM_KEY_PASSWORD")
+                    ?: error("CM_KEY_PASSWORD is missing.")
+            } else {
+                storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("sharedDebug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -54,6 +80,7 @@ dependencies {
 
     // Location
     implementation("com.google.android.gms:play-services-location:21.1.0")
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
 
     // WebRTC
     implementation("io.getstream:stream-webrtc-android:1.3.10")

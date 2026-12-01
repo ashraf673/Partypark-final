@@ -23,6 +23,14 @@
           }
         },
         {
+          "client_id": "698409253921-nni6f1tou36nfitjfp66ddd0ur2dg352.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.partypark.app",
+            "certificate_hash": "51dd572e80f2d8d92cb01715d346ae319fab88b1"
+          }
+        },
+        {
           "client_id": "698409253921-ep93rtoj1l3fr0qfgmr89aaatmg6418s.apps.googleusercontent.com",
           "client_type": 3
         }
