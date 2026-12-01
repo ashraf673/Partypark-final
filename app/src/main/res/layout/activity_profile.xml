@@ -53,6 +53,15 @@
         android:textColor="#FFFFFF"
         android:textColorHint="#94a3b8" />
 
+    <TextView
+        android:id="@+id/profile_email"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:text="Google account not connected"
+        android:textColor="#B9A9D4"
+        android:textSize="14sp" />
+
     <com.google.android.material.button.MaterialButton
         android:id="@+id/save_profile"
         android:layout_width="match_parent"

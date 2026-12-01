@@ -22,6 +22,7 @@ class ProfileActivity : AppCompatActivity() {
         val nameInput = findViewById<EditText>(R.id.profile_name)
         avatarView.text = avatar
         nameInput.setText(Profile.name(this))
+        findViewById<TextView>(R.id.profile_email).text = prefs.getString("personalEmail", "Not connected")?.ifBlank { "Not connected" } ?: "Not connected"
         findViewById<TextView>(R.id.profile_back).setOnClickListener { finish() }
         findViewById<MaterialButton>(R.id.change_avatar).setOnClickListener {
             AlertDialog.Builder(this)

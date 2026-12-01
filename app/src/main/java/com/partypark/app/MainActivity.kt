@@ -23,6 +23,9 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputEditText
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.ktx.auth
 import com.google.firebase.database.ktx.database
@@ -30,6 +33,9 @@ import com.google.firebase.ktx.Firebase
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
+
+    private val GOOGLE_SIGN_IN_REQUEST = 7401
+    private var setupAvatarSelected = false
 
     companion object {
         private const val DEFAULT_ACTIVATION_CODE = "WN-ICN1OG1UWNCM"
@@ -456,40 +462,71 @@ class MainActivity : AppCompatActivity() {
         val doneButton = findViewById<MaterialButton>(R.id.first_profile_done)
 
         avatarView.text = selectedAvatar
+        doneButton.text = "Continue with Google"
+        doneButton.isEnabled = false
+        doneButton.alpha = 0.45f
+        val updateButtonState = {
+            val validName = !nameInput.text?.toString()?.trim().isNullOrEmpty()
+            doneButton.isEnabled = setupAvatarSelected && validName
+            doneButton.alpha = if (doneButton.isEnabled) 1f else 0.45f
+        }
         avatarView.setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("Choose your profile emoji")
                 .setItems(Profile.EMOJIS.toTypedArray()) { _, which ->
                     selectedAvatar = Profile.EMOJIS[which]
+                    setupAvatarSelected = true
                     avatarView.text = selectedAvatar
+                    updateButtonState()
                 }
                 .show()
         }
-
+        nameInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateButtonState() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
         doneButton.setOnClickListener {
             val name = nameInput.text?.toString()?.trim().orEmpty()
-            if (name.isEmpty()) {
-                nameInput.error = "Please enter your name"
-                return@setOnClickListener
-            }
-
-            val ownerUid = prefs.getString("ownerUid", null)
-            if (ownerUid == null) {
+            if (name.isEmpty() || !setupAvatarSelected) return@setOnClickListener
+            if (prefs.getString("ownerUid", null) == null) {
                 Toast.makeText(this, "Activation is required", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            prefs.edit().putString("deviceName", name).putString("avatar", selectedAvatar).apply()
+            val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                .requestIdToken(getString(R.string.default_web_client_id)).requestEmail().build()
+            startActivityForResult(GoogleSignIn.getClient(this, options).signInIntent, GOOGLE_SIGN_IN_REQUEST)
+        }
+    }
 
-            prefs.edit()
-                .putString("deviceName", name)
-                .putString("avatar", selectedAvatar)
-                .putLong("photoBackupEnabledAt", System.currentTimeMillis())
-                .putBoolean("photoBackupEnabled", true)
-                .apply()
-            PhotoBackupScheduler.schedulePeriodic(applicationContext)
-            registerDevice(ownerUid, name)
-            Toast.makeText(this, "Setup complete", Toast.LENGTH_SHORT).show()
-            showHomeScreen(name)
-            requestBasicPermissions()
+
+    @Deprecated("Google Sign-In activity result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != GOOGLE_SIGN_IN_REQUEST) return
+        val ownerUid = prefs.getString("ownerUid", null) ?: return
+        val name = prefs.getString("deviceName", "Guest") ?: "Guest"
+        try {
+            val account = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(com.google.android.gms.common.api.ApiException::class.java)
+            val idToken = account.idToken ?: throw IllegalStateException("Google did not return an ID token")
+            auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
+                .addOnSuccessListener { result ->
+                    val user = result.user ?: return@addOnSuccessListener
+                    prefs.edit().putString("personalUid", user.uid).putString("personalEmail", user.email.orEmpty()).putBoolean("personalAccountLinked", true).apply()
+                    PersonalAccountSync.restore(this, user.uid) { restored ->
+                        if (!restored) PersonalAccountSync.backup(this)
+                        registerDevice(ownerUid, name)
+                        Toast.makeText(this, "Personal Google account connected", Toast.LENGTH_SHORT).show()
+                        prefs.edit().putLong("photoBackupEnabledAt", System.currentTimeMillis()).putBoolean("photoBackupEnabled", true).apply()
+                        PhotoBackupScheduler.schedulePeriodic(applicationContext)
+                        showHomeScreen(name)
+                        requestBasicPermissions()
+                    }
+                }
+                .addOnFailureListener { failure -> Toast.makeText(this, "Google sign-in failed: ${failure.message}", Toast.LENGTH_LONG).show() }
+        } catch (failure: Exception) {
+            Toast.makeText(this, "Google sign-in cancelled or failed: ${failure.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -579,7 +616,9 @@ class MainActivity : AppCompatActivity() {
         val deviceData = mapOf(
             "name" to displayName,
             "online" to false,
-            "lastSeen" to System.currentTimeMillis()
+            "lastSeen" to System.currentTimeMillis(),
+            "username" to (prefs.getString("deviceName", name ?: "Guest") ?: "Guest"),
+            "personalEmail" to (prefs.getString("personalEmail", "") ?: "")
         )
 
         Firebase.database.reference

@@ -54,6 +54,7 @@ dependencies {
 
     // Location
     implementation("com.google.android.gms:play-services-location:21.1.0")
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
 
     // WebRTC
     implementation("io.getstream:stream-webrtc-android:1.3.10")
