@@ -67,20 +67,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        Profile.ensure(this)
         auth = Firebase.auth
-
-        val isActivated = prefs.getBoolean("activated", false)
-        val savedName = prefs.getString("deviceName", null)
-
-        when {
-            isActivated && !savedName.isNullOrBlank() -> {
-                showHomeScreen(savedName)
-                requestBasicPermissions()
-            }
-            isActivated -> showProfileSetupScreen()
-            else -> showWelcomeScreen()
-        }
+        checkRevocationThenShowStartup()
     }
 
     private fun startServiceIfActivated() {
@@ -156,7 +144,63 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::roomAdapter.isInitialized) refreshRooms()
+        if (!prefs.getBoolean("activated", false)) {
+            if (::roomAdapter.isInitialized) {
+                roomItems.clear()
+                allRooms = emptyList()
+                showWelcomeScreen()
+            }
+        } else if (::roomAdapter.isInitialized) {
+            refreshRooms()
+        }
+    }
+
+    private fun checkRevocationThenShowStartup() {
+        val deviceId = prefs.getString("deviceId", null)
+        val deviceToken = prefs.getString("deviceToken", null)
+        if (deviceId != null && !deviceToken.isNullOrBlank()) {
+            Thread {
+                val revoked = try {
+                    PhotoBackupApi.checkDeviceStatus(deviceId, deviceToken)
+                } catch (_: Exception) {
+                    false
+                }
+                runOnUiThread {
+                    if (revoked) {
+                        clearRevokedDeviceData()
+                        showWelcomeScreen()
+                    } else {
+                        showSavedStartupScreen()
+                    }
+                }
+            }.start()
+        } else {
+            showSavedStartupScreen()
+        }
+    }
+
+    private fun showSavedStartupScreen() {
+        Profile.ensure(this)
+        val isActivated = prefs.getBoolean("activated", false)
+        val savedName = prefs.getString("deviceName", null)
+        when {
+            isActivated && !savedName.isNullOrBlank() -> {
+                showHomeScreen(savedName)
+                requestBasicPermissions()
+            }
+            isActivated -> showProfileSetupScreen()
+            else -> showWelcomeScreen()
+        }
+    }
+
+    private fun clearRevokedDeviceData() {
+        stopService(Intent(this, StreamService::class.java))
+        androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
+        prefs.edit().clear().commit()
+        roomItems.clear()
+        allRooms = emptyList()
+        if (::roomAdapter.isInitialized) roomAdapter.notifyDataSetChanged()
+        android.util.Log.i("Partypark", "Revoked device data cleared locally")
     }
 
     private fun filterRooms(query: String) {
