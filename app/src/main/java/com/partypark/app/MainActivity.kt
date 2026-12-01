@@ -534,7 +534,7 @@ class MainActivity : AppCompatActivity() {
 
         val deviceData = mapOf(
             "name" to displayName,
-            "online" to true,
+            "online" to false,
             "lastSeen" to System.currentTimeMillis()
         )
 
