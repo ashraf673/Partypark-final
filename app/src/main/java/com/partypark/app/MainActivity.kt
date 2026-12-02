@@ -353,9 +353,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openRoom(code: String) {
-        RoomLock.ask(this, code) { wipe ->
-            startActivity(Intent(this, RoomActivity::class.java)
-                .putExtra("room_code", code).putExtra("wipe_room", wipe))
+        RoomLock.ask(this, code) { emergency ->
+            val intent = Intent(this, RoomActivity::class.java)
+            if (emergency) intent.putExtra("emergency_room", true)
+            else intent.putExtra("room_code", code)
+            startActivity(intent)
         }
     }
 

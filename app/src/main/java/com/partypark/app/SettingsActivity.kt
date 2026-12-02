@@ -19,6 +19,9 @@ class SettingsActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.profile_item).setOnClickListener {
             startActivity(Intent(this, ProfileActivity::class.java))
         }
+        findViewById<TextView>(R.id.em_setup_item).setOnClickListener {
+            startActivity(Intent(this, RoomActivity::class.java).putExtra("emergency_room", true))
+        }
         findViewById<TextView>(R.id.nav_home).setOnClickListener { finish() }
     }
 }

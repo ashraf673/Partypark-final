@@ -118,6 +118,7 @@ class RoomActivity : AppCompatActivity() {
         if (::fsChat.isInitialized) fsChat.visibility = View.GONE
     }
     private var wipeRoom = false
+    private var emergencyMode = false
     private lateinit var bgToggle: TextView
     private lateinit var queueText: TextView
     private lateinit var ytPlayCover: View
@@ -230,9 +231,8 @@ class RoomActivity : AppCompatActivity() {
         chatList.adapter = chatAdapter
 
         roomAdapter = RoomListAdapter(roomItems, { entry ->
-            RoomLock.ask(this, entry.code) { wipe ->
-                wipeRoom = wipe
-                joinRoom(entry.code)
+            RoomLock.ask(this, entry.code) { emergency ->
+                if (emergency) openEmergencyRoom() else joinRoom(entry.code)
             }
         }, { entry, anchor ->
             showRoomCardMenu(entry, anchor)
@@ -283,7 +283,9 @@ class RoomActivity : AppCompatActivity() {
                 refreshNotification()
             }
         }
-        findViewById<LinearLayout>(R.id.members_btn).setOnClickListener { showMembers() }
+        findViewById<LinearLayout>(R.id.members_btn).setOnClickListener {
+            if (emergencyMode) editEmergencyCount() else showMembers()
+        }
         findViewById<MaterialButton>(R.id.send_btn).setOnClickListener { sendMessage() }
         findViewById<TextView>(R.id.reply_cancel).setOnClickListener { clearReply() }
         messageInput.addTextChangedListener(object : android.text.TextWatcher {
@@ -300,7 +302,9 @@ class RoomActivity : AppCompatActivity() {
 
         val openCode = intent.getStringExtra("room_code")
         wipeRoom = intent.getBooleanExtra("wipe_room", false)
-        if (!openCode.isNullOrBlank()) {
+        if (intent.getBooleanExtra("emergency_room", false)) {
+            openEmergencyRoom()
+        } else if (!openCode.isNullOrBlank()) {
             lobbyLayout.visibility = View.GONE
             roomLayout.visibility = View.VISIBLE
             joinRoom(openCode)
@@ -645,6 +649,48 @@ class RoomActivity : AppCompatActivity() {
         }
     }
 
+    private fun openEmergencyRoom() {
+        emergencyMode = true
+        EmergencyRoom.markReady(this)
+        currentRoomCode = EmergencyRoom.code(this)
+        roomNameText.text = EmergencyRoom.name(this)
+        roomCodeText.text = currentRoomCode
+        lobbyLayout.visibility = View.GONE
+        roomLayout.visibility = View.VISIBLE
+        messages.clear()
+        messages.addAll(EmergencyRoom.messages(this))
+        chatAdapter.notifyDataSetChanged()
+        if (messages.isNotEmpty()) chatList.scrollToPosition(messages.lastIndex)
+        onlineCount.text = EmergencyRoom.members(this).toString()
+        hidePlayerControls()
+        val savedUrl = EmergencyRoom.url(this)
+        if (savedUrl.isBlank()) {
+            loadedUrl = null
+            showPlayerBox(false)
+        } else {
+            loadedUrl = savedUrl
+            acceptLocalEvents = true
+            loadVideo(savedUrl, EmergencyRoom.position(this), true)
+        }
+        applyOrientation()
+    }
+
+    private fun editEmergencyCount() {
+        val input = EditText(this)
+        input.inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        input.setText(EmergencyRoom.members(this).toString())
+        AlertDialog.Builder(this)
+            .setTitle("Online")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val count = input.text.toString().trim().toIntOrNull() ?: 0
+                EmergencyRoom.saveMembers(this, count)
+                onlineCount.text = count.coerceAtLeast(0).toString()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun listenToRoom(code: String) {
         stopListening()
         listeningCode = code
@@ -869,6 +915,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun syncHeartbeat() {
+        if (emergencyMode) return
         if (System.currentTimeMillis() < holdRoomClockUntil) return
         if (currentRoomCode == null || loadedUrl == null || localBuffering || !sawPlayback) return
         val playing = if (usingExo) exoPlayer?.isPlaying == true else playPauseBtn.text == "Pause"
@@ -888,6 +935,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun publishClock(position: Double) {
+        if (emergencyMode) return
         val code = currentRoomCode ?: return
         val at = System.currentTimeMillis()
         clockPosition = position
@@ -896,6 +944,10 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun pushState(position: Double, playing: Boolean, notice: String? = null) {
+        if (emergencyMode) {
+            EmergencyRoom.savePlayback(this, loadedUrl, position)
+            return
+        }
         if (applyingRemote) return
         val code = currentRoomCode ?: return
         val url = loadedUrl ?: return
@@ -984,8 +1036,29 @@ class RoomActivity : AppCompatActivity() {
 
     private fun sendMessage() {
         val text = messageInput.text.toString().trim()
-        val code = currentRoomCode ?: return
         if (text.isEmpty()) return
+        if (emergencyMode) {
+            val msg = ChatMessage(
+                key = java.util.UUID.randomUUID().toString(),
+                name = myName(),
+                senderId = myDeviceId(),
+                text = text,
+                ts = System.currentTimeMillis(),
+                kind = "chat",
+                replyName = replyTo?.name,
+                replyText = replyTo?.text,
+                reactions = emptyMap(),
+                avatar = Profile.avatar(this)
+            )
+            messages.add(msg)
+            chatAdapter.notifyItemInserted(messages.lastIndex)
+            chatList.scrollToPosition(messages.lastIndex)
+            EmergencyRoom.saveMessages(this, messages)
+            messageInput.text.clear()
+            clearReply()
+            return
+        }
+        val code = currentRoomCode ?: return
         val myName = prefs.getString("deviceName", "Guest") ?: "Guest"
         val payload = hashMapOf<String, Any>(
             "name" to myName,
@@ -1040,6 +1113,14 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun clearChat() {
+        if (emergencyMode) {
+            messages.clear()
+            overlayMessages.clear()
+            chatAdapter.notifyDataSetChanged()
+            EmergencyRoom.saveMessages(this, messages)
+            renderOverlay()
+            return
+        }
         val code = currentRoomCode ?: return
         db.child("rooms").child(code).child("messages").removeValue()
         messages.clear()
@@ -1049,6 +1130,12 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun clearVideo() {
+        if (emergencyMode) {
+            EmergencyRoom.savePlayback(this, "", 0.0)
+            stopLocalVideo()
+            showPlayerBox(false)
+            return
+        }
         val code = currentRoomCode ?: return
         db.child("rooms").child(code).child("player").setValue(mapOf(
             "url" to "",
@@ -1296,6 +1383,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun syncHistory() {
+        if (emergencyMode) return
         val code = currentRoomCode ?: return
         db.child("rooms").child(code).child("history").setValue(playHistory.toList())
     }
@@ -1305,6 +1393,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun syncQueue() {
+        if (emergencyMode) return
         val code = currentRoomCode ?: return
         db.child("rooms").child(code).child("queue").setValue(videoQueue.toList())
     }
@@ -1384,6 +1473,14 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun loadAndSync(url: String, notice: String? = null) {
+        if (emergencyMode) {
+            loadedUrl = url
+            acceptLocalEvents = true
+            EmergencyRoom.savePlayback(this, url, 0.0)
+            if (!notice.isNullOrBlank()) flash(notice)
+            loadVideo(url, 0.0, true)
+            return
+        }
         val code = currentRoomCode ?: return
         loadedUrl = url
         acceptLocalEvents = false
@@ -1760,6 +1857,7 @@ class RoomActivity : AppCompatActivity() {
         }
         positionText.text = formatTime(positionMs.coerceAtLeast(0L))
         playPauseBtn.text = if (playing) "Pause" else "Play"
+        if (emergencyMode) EmergencyRoom.savePlayback(this, loadedUrl, positionMs / 1000.0)
     }
 
     private fun formatTime(ms: Long): String {
@@ -1855,7 +1953,7 @@ class RoomActivity : AppCompatActivity() {
 
     private fun leaveRoom() {
         val code = currentRoomCode
-        if (code != null) markOffline(code)
+        if (code != null && !emergencyMode) markOffline(code)
         holdChrome = false
         setWatchFullscreen(false)
         streamExtractor.cancel()
@@ -1922,7 +2020,7 @@ class RoomActivity : AppCompatActivity() {
         bufferSpinner.visibility = if (on) View.VISIBLE else View.GONE
         if (on) bufferSpinner.bringToFront()
         val code = currentRoomCode
-        if (!sawPlayback || code == null) return
+        if (!sawPlayback || code == null || emergencyMode) return
         if (on) {
             reportedBuffer = true
             db.child("rooms").child(code).child("buffering").child(myDeviceId())
@@ -1935,6 +2033,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun clearBufferReport() {
+        if (emergencyMode) return
         val code = currentRoomCode ?: return
         db.child("rooms").child(code).child("buffering").child(myDeviceId()).removeValue()
     }
@@ -2144,11 +2243,13 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun markOffline(code: String) {
+        if (emergencyMode) return
         db.child("rooms").child(code).child("members").child(myDeviceId()).child("online").setValue(false)
         db.child("rooms").child(code).child("typing").child(myDeviceId()).removeValue()
     }
 
     private fun pulseTyping(text: String) {
+        if (emergencyMode) return
         val code = currentRoomCode ?: return
         messageInput.removeCallbacks(typingIdle)
         if (text.isBlank()) {
@@ -2163,6 +2264,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun clearTyping() {
+        if (emergencyMode) return
         val code = currentRoomCode ?: return
         db.child("rooms").child(code).child("typing").child(myDeviceId()).removeValue()
     }
@@ -2266,6 +2368,11 @@ class RoomActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 val name = input.text.toString().trim().ifEmpty { "Room" }
+                if (emergencyMode) {
+                    EmergencyRoom.saveName(this, name)
+                    roomNameText.text = name
+                    return@setPositiveButton
+                }
                 db.child("rooms").child(code).child("name").setValue(name)
                 roomNameText.text = name
                 prefs.edit().putString("roomName_$code", name).apply()
@@ -2455,6 +2562,10 @@ class RoomActivity : AppCompatActivity() {
             val mine = msg.senderId == myDeviceId() || (msg.senderId.isEmpty() && msg.name == myName())
             if (!mine) {
                 Toast.makeText(this, "You can only delete your own message", Toast.LENGTH_SHORT).show()
+            } else if (emergencyMode) {
+                messages.removeAll { it.key == msg.key }
+                chatAdapter.notifyDataSetChanged()
+                EmergencyRoom.saveMessages(this, messages)
             } else {
                 val code = currentRoomCode ?: return@action
                 db.child("rooms").child(code).child("messages").child(msg.key).removeValue()
@@ -2470,6 +2581,17 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun react(msg: ChatMessage, emoji: String) {
+        if (emergencyMode) {
+            val index = messages.indexOfFirst { it.key == msg.key }
+            if (index < 0) return
+            val reactions = msg.reactions.toMutableMap()
+            if (reactions[myDeviceId()]?.first == emoji) reactions.remove(myDeviceId())
+            else reactions[myDeviceId()] = emoji to myName()
+            messages[index] = msg.copy(reactions = reactions)
+            chatAdapter.notifyItemChanged(index)
+            EmergencyRoom.saveMessages(this, messages)
+            return
+        }
         val code = currentRoomCode ?: return
         if (msg.key.isEmpty()) return
         val ref = db.child("rooms").child(code).child("messages").child(msg.key)
