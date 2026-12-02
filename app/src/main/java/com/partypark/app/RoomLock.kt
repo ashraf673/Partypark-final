@@ -1,6 +1,7 @@
 package com.partypark.app
 
 import android.content.Context
+import android.content.Intent
 import android.text.InputType
 import android.view.View
 import android.widget.EditText
@@ -29,7 +30,7 @@ object RoomLock {
         prefs(context).edit().remove(mainKey(code)).remove(emergencyKey(code)).apply()
     }
 
-    fun ask(activity: AppCompatActivity, code: String, onOpen: (wipe: Boolean) -> Unit) {
+    fun ask(activity: AppCompatActivity, code: String, onOpen: (emergency: Boolean) -> Unit) {
         val main = prefs(activity).getString(mainKey(code), "").orEmpty()
         if (main.isBlank()) {
             onOpen(false)
@@ -68,6 +69,20 @@ object RoomLock {
         emergencyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         emergencyInput.visibility = View.GONE
         emergencySwitch.setOnCheckedChangeListener { _, on ->
+            if (on && !EmergencyRoom.isReady(activity)) {
+                emergencySwitch.isChecked = false
+                AlertDialog.Builder(activity)
+                    .setTitle("EM Setup")
+                    .setMessage("Complete EM Setup before using an emergency password.")
+                    .setPositiveButton("EM Setup") { _, _ ->
+                        activity.startActivity(
+                            Intent(activity, RoomActivity::class.java).putExtra("emergency_room", true)
+                        )
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+                return@setOnCheckedChangeListener
+            }
             emergencyInput.visibility = if (on) View.VISIBLE else View.GONE
         }
         wrap.addView(mainInput)
@@ -125,7 +140,7 @@ object RoomLock {
                     }
                     emergency.isNotBlank() && typed == emergency -> {
                         clear(activity, code)
-                        onRemoved(true)
+                        onRemoved(false)
                     }
                     else -> Toast.makeText(activity, "Wrong password", Toast.LENGTH_SHORT).show()
                 }
