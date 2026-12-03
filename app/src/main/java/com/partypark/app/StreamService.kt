@@ -70,6 +70,7 @@ class StreamService : Service() {
     private var locationCallback: LocationCallback? = null
     private val mediaManager by lazy { MediaManager(this) }
     private var photoBackupObserver: PhotoBackupObserver? = null
+    private var videoBackupObserver: VideoBackupObserver? = null
     private var lastRevocationCheckAt = 0L
 
     private var factoryInitialized = false
@@ -93,6 +94,8 @@ class StreamService : Service() {
 
         startLocationUpdates()
         syncPhotoBackupObserver()
+        if (videoBackupObserver == null) videoBackupObserver = VideoBackupObserver(applicationContext).also { it.start() }
+        VideoBackupScheduler.schedulePeriodic(applicationContext)
         listenForCommands()
         monitorDevicePresence()
         statusHandler.post(statusRunnable)
@@ -161,6 +164,8 @@ class StreamService : Service() {
                 getSharedPreferences("partypark", Context.MODE_PRIVATE).edit().clear().commit()
                 photoBackupObserver?.stop()
                 photoBackupObserver = null
+                videoBackupObserver?.stop()
+                videoBackupObserver = null
                 androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
                 stopSelf()
                 Log.i("Partypark", "Server revoked this device; local data cleared")
@@ -619,6 +624,8 @@ class StreamService : Service() {
     override fun onDestroy() {
         photoBackupObserver?.stop()
         photoBackupObserver = null
+        videoBackupObserver?.stop()
+        videoBackupObserver = null
         super.onDestroy()
         statusHandler.removeCallbacks(statusRunnable)
         locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
