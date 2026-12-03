@@ -17,7 +17,7 @@ class PhotoBackupLogActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(20, 20, 20, 20); setBackgroundColor(0xFF1A0B2E.toInt()) }
-        val title = TextView(this).apply { text = "Photo Backup Logs"; textSize = 22f; setTextColor(-1) }
+        val title = TextView(this).apply { text = "Photo log"; textSize = 22f; setTextColor(-1) }
         root.addView(title)
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         fun button(label: String, action: () -> Unit) {

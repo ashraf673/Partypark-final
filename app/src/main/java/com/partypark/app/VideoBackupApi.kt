@@ -76,6 +76,7 @@ internal object VideoBackupApi {
         fileName: String,
         mimeType: String,
         kind: String,
+        onProgress: ((sent: Long, total: Long) -> Unit)? = null,
         open: () -> java.io.InputStream
     ): String {
         val session = json("/v1/videos/upload-sessions", "POST", token, JSONObject()
@@ -115,6 +116,7 @@ internal object VideoBackupApi {
                     throw IllegalStateException(error.ifBlank { "Video upload failed ($status)" })
                 }
                 offset += filled
+                onProgress?.invoke(offset, total)
             }
         }
         val id = driveFileId ?: throw IllegalStateException("Drive did not confirm the video")
