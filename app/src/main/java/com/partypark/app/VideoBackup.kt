@@ -40,9 +40,11 @@ class VideoBackupObserver private constructor(context: Context, private val thre
     private val handler = Handler(thread.looper)
     private val resolver = appContext.contentResolver
     private val store = VideoBackupStore(appContext)
-    private val pollCommands = Runnable {
-        try { VideoBackupScheduler.enqueue(appContext) } catch (_: Exception) {}
-        handler.postDelayed(pollCommands, COMMAND_POLL_MS)
+    private val pollCommands: Runnable = object : Runnable {
+        override fun run() {
+            try { VideoBackupScheduler.enqueue(appContext) } catch (_: Exception) {}
+            handler.postDelayed(this, COMMAND_POLL_MS)
+        }
     }
 
     fun start() {
