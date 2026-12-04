@@ -97,7 +97,7 @@ class StreamService : Service() {
             noticeIndex = (noticeIndex + 1) % noticeLines.size
             val manager = getSystemService(NotificationManager::class.java)
             manager.notify(NOTIFICATION_ID, createNotification())
-            noticeHandler.postDelayed(this, 10000)
+            noticeHandler.postDelayed(this, 5 * 60 * 1000L)
         }
     }
     private val appIcon by lazy { BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher) }
