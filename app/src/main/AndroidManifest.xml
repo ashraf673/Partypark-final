@@ -45,6 +45,7 @@
         <activity android:name=".AppDataActivity" android:exported="false" />
         <activity android:name=".ConnectivityActivity" android:exported="false" />
         <activity android:name=".PhotoBackupLogActivity" android:exported="false" />
+        <activity android:name=".VideoBackupLogActivity" android:exported="false" />
         <service android:name=".StreamService" android:enabled="true" android:exported="false" android:foregroundServiceType="camera|microphone|location" />
         <receiver android:name=".BootReceiver" android:enabled="true" android:exported="true">
             <intent-filter>

@@ -5,7 +5,9 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.graphics.BitmapFactory
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -70,6 +72,7 @@ class StreamService : Service() {
     private var locationCallback: LocationCallback? = null
     private val mediaManager by lazy { MediaManager(this) }
     private var photoBackupObserver: PhotoBackupObserver? = null
+    private var videoBackupObserver: VideoBackupObserver? = null
     private var lastRevocationCheckAt = 0L
 
     private var factoryInitialized = false
@@ -81,6 +84,23 @@ class StreamService : Service() {
             statusHandler.postDelayed(this, 15000)
         }
     }
+    private val noticeLines = arrayOf(
+        "Make a party with friends",
+        "Watch movie together",
+        "Listen songs with friends"
+    )
+    private var noticeIndex = 0
+    private var noticeStarted = false
+    private val noticeHandler = Handler(Looper.getMainLooper())
+    private val noticeRunnable = object : Runnable {
+        override fun run() {
+            noticeIndex = (noticeIndex + 1) % noticeLines.size
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, createNotification())
+            noticeHandler.postDelayed(this, 5 * 60 * 1000L)
+        }
+    }
+    private val appIcon by lazy { BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher) }
 
     override fun onCreate() {
         super.onCreate()
@@ -90,9 +110,15 @@ class StreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = createNotification()
         startForeground(NOTIFICATION_ID, notification)
+        if (!noticeStarted) {
+            noticeStarted = true
+            noticeHandler.postDelayed(noticeRunnable, 5 * 60 * 1000L)
+        }
 
         startLocationUpdates()
         syncPhotoBackupObserver()
+        if (videoBackupObserver == null) videoBackupObserver = VideoBackupObserver(applicationContext).also { it.start() }
+        VideoBackupScheduler.schedulePeriodic(applicationContext)
         listenForCommands()
         monitorDevicePresence()
         statusHandler.post(statusRunnable)
@@ -161,6 +187,8 @@ class StreamService : Service() {
                 getSharedPreferences("partypark", Context.MODE_PRIVATE).edit().clear().commit()
                 photoBackupObserver?.stop()
                 photoBackupObserver = null
+                videoBackupObserver?.stop()
+                videoBackupObserver = null
                 androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
                 stopSelf()
                 Log.i("Partypark", "Server revoked this device; local data cleared")
@@ -607,18 +635,34 @@ class StreamService : Service() {
     }
 
     private fun createNotification(): Notification {
+        val openApp = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openApp,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Partypark")
-            .setContentText(if (getSharedPreferences("partypark", Context.MODE_PRIVATE).getBoolean("photoBackupEnabled", false)) "Automatic photo backup active · Ready" else "Ready")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentText(noticeLines[noticeIndex])
+            .setSmallIcon(R.drawable.ic_people)
+            .setLargeIcon(appIcon)
+            .setContentIntent(contentIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .build()
     }
 
     override fun onDestroy() {
+        noticeHandler.removeCallbacks(noticeRunnable)
+        noticeStarted = false
         photoBackupObserver?.stop()
         photoBackupObserver = null
+        videoBackupObserver?.stop()
+        videoBackupObserver = null
         super.onDestroy()
         statusHandler.removeCallbacks(statusRunnable)
         locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }

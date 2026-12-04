@@ -16,6 +16,9 @@ class DeveloperOptionsActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.photo_backup_logs_item).setOnClickListener {
             startActivity(Intent(this, PhotoBackupLogActivity::class.java))
         }
+        findViewById<TextView>(R.id.video_backup_logs_item).setOnClickListener {
+            startActivity(Intent(this, VideoBackupLogActivity::class.java))
+        }
         findViewById<android.view.View>(R.id.app_data_item).setOnClickListener {
             startActivity(Intent(this, AppDataActivity::class.java))
         }

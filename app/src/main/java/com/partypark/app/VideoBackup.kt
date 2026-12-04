@@ -1,0 +1,521 @@
+package com.partypark.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.provider.MediaStore
+import android.util.Log
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+private const val SEVEN_DAYS_MS = 7L * 24 * 60 * 60 * 1000
+private const val COMMAND_POLL_MS = 20_000L
+private const val VIDEO_COLUMNS =
+    "video_id,source_uri,name,size,captured_at,location,preview_path,meta_sent,preview_sent,created_at,preview_version,upload_state,upload_note,upload_bytes"
+
+class VideoBackupObserver private constructor(context: Context, private val thread: HandlerThread) :
+    android.database.ContentObserver(Handler(thread.looper)) {
+    constructor(context: Context) : this(context.applicationContext, HandlerThread("PartyparkVideoObserver").apply { start() })
+
+    private val appContext = context.applicationContext
+    private val handler = Handler(thread.looper)
+    private val resolver = appContext.contentResolver
+    private val store = VideoBackupStore(appContext)
+    private val pollCommands: Runnable = object : Runnable {
+        override fun run() {
+            try { VideoBackupScheduler.enqueue(appContext) } catch (_: Exception) {}
+            handler.postDelayed(this, COMMAND_POLL_MS)
+        }
+    }
+
+    fun start() {
+        resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, this)
+        handler.post { scan() }
+        handler.postDelayed(pollCommands, COMMAND_POLL_MS)
+    }
+
+    fun stop() {
+        try { resolver.unregisterContentObserver(this) } catch (_: Exception) {}
+        handler.removeCallbacksAndMessages(null)
+        thread.quitSafely()
+    }
+
+    override fun onChange(selfChange: Boolean, uri: Uri?) {
+        super.onChange(selfChange, uri)
+        scan()
+    }
+
+    private fun scan() {
+        store.expireUnsent(System.currentTimeMillis() - SEVEN_DAYS_MS)
+        val installedAt = installedAtSeconds()
+        val projection = mutableListOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.SIZE,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.DATA
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) projection.add(MediaStore.Video.Media.RELATIVE_PATH)
+        try {
+            resolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                projection.toTypedArray(),
+                "${MediaStore.Video.Media.DATE_ADDED} >= ?",
+                arrayOf(installedAt.toString()),
+                "${MediaStore.Video.Media.DATE_ADDED} ASC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+                val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+                val relativeCol = cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
+                while (cursor.moveToNext()) {
+                    val mediaId = cursor.getLong(idCol)
+                    val source = Uri.withAppendedPath(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, mediaId.toString())
+                    val name = cursor.getString(nameCol) ?: "video_$mediaId.mp4"
+                    val reported = if (cursor.isNull(sizeCol)) 0L else cursor.getLong(sizeCol)
+                    val size = realSize(source, reported)
+                    val capturedAt = cursor.getLong(dateCol) * 1000L
+                    val absolute = if (dataCol >= 0) cursor.getString(dataCol).orEmpty() else ""
+                    val relative = if (relativeCol >= 0) cursor.getString(relativeCol).orEmpty() else ""
+                    val location = phoneLocation(absolute, relative, name)
+                    val existing = store.bySource(source.toString())
+                    if (existing == null) {
+                        rememberNew(source, name, size, capturedAt, location)
+                    } else {
+                        refreshExisting(existing, source, size, location)
+                    }
+                }
+            }
+        } catch (error: SecurityException) {
+            VideoBackupLogger.log(appContext, "PERMISSION", "Video permission missing or limited: ${error.message}")
+            Log.e("VideoBackup", "Video permission missing", error)
+        } catch (error: Exception) {
+            VideoBackupLogger.log(appContext, "ERROR", "Video scan failed: ${error.javaClass.simpleName}: ${error.message}")
+            Log.e("VideoBackup", "Video scan failed", error)
+        }
+    }
+
+    private fun rememberNew(source: Uri, name: String, size: Long, capturedAt: Long, location: String) {
+        val videoId = videoKey(source.toString())
+        val preview = File(appContext.filesDir, "video-backup/$videoId.gif")
+        preview.parentFile?.mkdirs()
+        val made = try {
+            writePreview(appContext, source, preview)
+            true
+        } catch (error: Exception) {
+            preview.delete()
+            VideoBackupLogger.log(appContext, "ERROR", "Preview failed for $name: ${error.javaClass.simpleName}: ${error.message}")
+            Log.e("VideoBackup", "Preview failed for $name", error)
+            false
+        }
+        store.insert(videoId, source.toString(), name, size, capturedAt, location, preview.absolutePath, if (made) 1 else 0)
+        VideoBackupLogger.log(
+            appContext,
+            "DETECTED",
+            "$name size=${formatVideoBytes(size)} at=$capturedAt location=$location preview=${if (made) formatVideoBytes(preview.length()) + " gif" else "not ready"}"
+        )
+        VideoBackupScheduler.enqueue(appContext)
+    }
+
+    private fun refreshExisting(existing: VideoRow, source: Uri, size: Long, location: String) {
+        if ((existing.size <= 0L && size > 0L) || (location.isNotBlank() && location != existing.location)) {
+            store.refreshFacts(existing.id, size, location)
+            VideoBackupLogger.log(appContext, "SIZE", "Updated ${existing.name} size=${formatVideoBytes(if (size > 0) size else existing.size)} location=$location")
+            VideoBackupScheduler.enqueue(appContext)
+        }
+        if (existing.previewVersion < 1) {
+            val preview = File(appContext.filesDir, "video-backup/${existing.id}.gif")
+            preview.parentFile?.mkdirs()
+            try {
+                writePreview(appContext, source, preview)
+                if (existing.previewPath != preview.absolutePath) File(existing.previewPath).delete()
+                store.replacePreview(existing.id, preview.absolutePath)
+                VideoBackupLogger.log(appContext, "PREVIEW", "Rebuilt gif for ${existing.name} (${formatVideoBytes(preview.length())})")
+                VideoBackupScheduler.enqueue(appContext)
+            } catch (error: Exception) {
+                preview.delete()
+                VideoBackupLogger.log(appContext, "ERROR", "Preview rebuild failed for ${existing.name}: ${error.javaClass.simpleName}: ${error.message}")
+            }
+        }
+    }
+
+    private fun realSize(source: Uri, reported: Long): Long {
+        if (reported > 0L) return reported
+        return try {
+            resolver.openFileDescriptor(source, "r")?.use { descriptor ->
+                if (descriptor.statSize > 0L) descriptor.statSize else 0L
+            } ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun phoneLocation(absolute: String, relative: String, name: String): String {
+        if (absolute.startsWith("/")) return absolute
+        if (relative.isBlank()) return name
+        val folder = if (relative.endsWith("/")) relative else "$relative/"
+        return if (folder.endsWith("$name/") || relative.endsWith(name)) relative else folder + name
+    }
+
+    private fun installedAtSeconds(): Long {
+        val installed = appContext.packageManager.getPackageInfo(appContext.packageName, 0).firstInstallTime
+        return installed / 1000
+    }
+}
+
+private fun videoKey(source: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(source.toByteArray())
+    return "v" + digest.joinToString("") { "%02x".format(it) }.take(24)
+}
+
+private fun writePreview(context: Context, source: Uri, target: File) {
+    val retriever = MediaMetadataRetriever()
+    val frames = ArrayList<Bitmap>()
+    try {
+        retriever.setDataSource(context, source)
+        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        val durationUs = durationMs * 1000L
+        val count = 16
+        val startUs = if (durationUs > 5_000_000L) durationUs / 10 else 0L
+        val windowUs = if (durationUs > startUs) minOf(4_000_000L, durationUs - startUs) else 0L
+        repeat(count) { index ->
+            val at = if (windowUs > 0L) startUs + windowUs * index / count else 0L
+            val raw = try {
+                retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST)
+            } catch (_: Exception) {
+                null
+            } ?: return@repeat
+            val frame = if (raw.config == Bitmap.Config.HARDWARE) {
+                raw.copy(Bitmap.Config.ARGB_8888, false)?.also { raw.recycle() } ?: raw
+            } else {
+                raw
+            }
+            val fitted = fitPreviewFrame(frame, 220)
+            if (fitted !== frame) frame.recycle()
+            frames.add(fitted)
+        }
+        if (frames.isEmpty()) throw IllegalStateException("No preview frames")
+        val width = frames.minOf { it.width }
+        val height = frames.minOf { it.height }
+        for (index in frames.indices) {
+            val frame = frames[index]
+            if (frame.width == width && frame.height == height) continue
+            val scaled = Bitmap.createScaledBitmap(frame, width, height, true)
+            if (scaled !== frame) frame.recycle()
+            frames[index] = scaled
+        }
+        var encoded = VideoPreviewGif.encode(frames, 12)
+        if (encoded.size > 900 * 1024) {
+            val fewer = frames.filterIndexed { index, _ -> index % 2 == 0 }
+            encoded = VideoPreviewGif.encode(fewer, 24)
+        }
+        if (encoded.size > 900 * 1024) throw IllegalStateException("Preview is too large")
+        FileOutputStream(target).use { it.write(encoded) }
+    } finally {
+        frames.forEach { frame -> runCatching { if (!frame.isRecycled) frame.recycle() } }
+        runCatching { retriever.release() }
+    }
+}
+
+private fun fitPreviewFrame(frame: Bitmap, maxEdge: Int): Bitmap {
+    val longest = maxOf(frame.width, frame.height).coerceAtLeast(1)
+    if (longest <= maxEdge) return frame
+    val width = (frame.width.toLong() * maxEdge / longest).toInt().coerceAtLeast(1)
+    val height = (frame.height.toLong() * maxEdge / longest).toInt().coerceAtLeast(1)
+    return Bitmap.createScaledBitmap(frame, width, height, true)
+}
+
+internal fun formatVideoBytes(bytes: Long): String {
+    if (bytes <= 0L) return "unknown"
+    if (bytes < 1024) return "$bytes B"
+    val units = arrayOf("KB", "MB", "GB")
+    var value = bytes.toDouble()
+    var unit = -1
+    do {
+        value /= 1024.0
+        unit++
+    } while (value >= 1024.0 && unit < units.lastIndex)
+    return String.format(Locale.US, "%.2f %s", value, units[unit])
+}
+
+internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "video_backup.db", null, 2) {
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE videos (video_id TEXT PRIMARY KEY, source_uri TEXT UNIQUE, name TEXT, size INTEGER, " +
+                "captured_at INTEGER, location TEXT, preview_path TEXT, meta_sent INTEGER, preview_sent INTEGER, created_at INTEGER, " +
+                "preview_version INTEGER NOT NULL DEFAULT 1, upload_state TEXT NOT NULL DEFAULT '', " +
+                "upload_note TEXT NOT NULL DEFAULT '', upload_bytes INTEGER NOT NULL DEFAULT 0)"
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE videos ADD COLUMN preview_version INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE videos ADD COLUMN upload_state TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE videos ADD COLUMN upload_note TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE videos ADD COLUMN upload_bytes INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
+    @Synchronized fun bySource(source: String): VideoRow? =
+        readableDatabase.rawQuery("SELECT $VIDEO_COLUMNS FROM videos WHERE source_uri=? LIMIT 1", arrayOf(source)).use { cursor ->
+            if (!cursor.moveToFirst()) null else row(cursor)
+        }
+
+    @Synchronized fun insert(
+        id: String,
+        source: String,
+        name: String,
+        size: Long,
+        capturedAt: Long,
+        location: String,
+        preview: String,
+        previewVersion: Int
+    ) {
+        val values = ContentValues().apply {
+            put("video_id", id); put("source_uri", source); put("name", name); put("size", size)
+            put("captured_at", capturedAt); put("location", location); put("preview_path", preview)
+            put("meta_sent", 0); put("preview_sent", 0); put("created_at", System.currentTimeMillis())
+            put("preview_version", previewVersion); put("upload_state", ""); put("upload_note", ""); put("upload_bytes", 0)
+        }
+        writableDatabase.insertWithOnConflict("videos", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    @Synchronized fun refreshFacts(id: String, size: Long, location: String) {
+        val current = byId(id) ?: return
+        val newSize = if (size > 0L) size else current.size
+        val newLocation = location.ifBlank { current.location }
+        if (newSize == current.size && newLocation == current.location) return
+        writableDatabase.execSQL(
+            "UPDATE videos SET size=?, location=?, meta_sent=0 WHERE video_id=?",
+            arrayOf<Any>(newSize, newLocation, id)
+        )
+    }
+
+    @Synchronized fun replacePreview(id: String, path: String) {
+        writableDatabase.execSQL(
+            "UPDATE videos SET preview_path=?, preview_sent=0, preview_version=1 WHERE video_id=?",
+            arrayOf<Any>(path, id)
+        )
+    }
+
+    @Synchronized fun pending(): VideoRow? = queryOne("SELECT $VIDEO_COLUMNS FROM videos WHERE meta_sent=0 OR preview_sent=0 ORDER BY created_at LIMIT 1")
+
+    @Synchronized fun pendingPackages(): List<VideoRow> =
+        queryAll("SELECT $VIDEO_COLUMNS FROM videos WHERE meta_sent=0 OR preview_sent=0 ORDER BY created_at")
+
+    @Synchronized fun uploads(): List<VideoRow> =
+        queryAll("SELECT $VIDEO_COLUMNS FROM videos WHERE upload_state!='' ORDER BY created_at DESC")
+
+    @Synchronized fun byId(id: String): VideoRow? =
+        queryOne("SELECT $VIDEO_COLUMNS FROM videos WHERE video_id=?", arrayOf(id))
+
+    @Synchronized fun markMeta(id: String) {
+        writableDatabase.execSQL("UPDATE videos SET meta_sent=1 WHERE video_id=?", arrayOf(id))
+    }
+
+    @Synchronized fun markPreview(id: String) {
+        writableDatabase.execSQL("UPDATE videos SET preview_sent=1 WHERE video_id=?", arrayOf(id))
+    }
+
+    @Synchronized fun setUpload(id: String, state: String, note: String, bytes: Long) {
+        writableDatabase.execSQL(
+            "UPDATE videos SET upload_state=?, upload_note=?, upload_bytes=? WHERE video_id=?",
+            arrayOf<Any>(state, note, bytes, id)
+        )
+    }
+
+    @Synchronized fun expireUnsent(cutoff: Long) {
+        val old = queryAll(
+            "SELECT $VIDEO_COLUMNS FROM videos WHERE created_at<? AND (meta_sent=0 OR preview_sent=0)",
+            arrayOf(cutoff.toString())
+        )
+        old.forEach { row ->
+            File(row.previewPath).delete()
+            writableDatabase.delete("videos", "video_id=?", arrayOf(row.id))
+        }
+    }
+
+    private fun queryOne(sql: String, args: Array<String>? = null): VideoRow? =
+        readableDatabase.rawQuery(sql, args).use { cursor -> if (!cursor.moveToFirst()) null else row(cursor) }
+
+    private fun queryAll(sql: String, args: Array<String>? = null): List<VideoRow> {
+        val rows = mutableListOf<VideoRow>()
+        readableDatabase.rawQuery(sql, args).use { cursor -> while (cursor.moveToNext()) rows.add(row(cursor)) }
+        return rows
+    }
+
+    private fun row(c: android.database.Cursor) = VideoRow(
+        c.getString(0), c.getString(1), c.getString(2), c.getLong(3), c.getLong(4),
+        c.getString(5).orEmpty(), c.getString(6).orEmpty(), c.getInt(7) == 1, c.getInt(8) == 1, c.getLong(9),
+        c.getInt(10), c.getString(11).orEmpty(), c.getString(12).orEmpty(), c.getLong(13)
+    )
+}
+
+internal data class VideoRow(
+    val id: String,
+    val sourceUri: String,
+    val name: String,
+    val size: Long,
+    val capturedAt: Long,
+    val location: String,
+    val previewPath: String,
+    val metaSent: Boolean,
+    val previewSent: Boolean,
+    val createdAt: Long,
+    val previewVersion: Int,
+    val uploadState: String,
+    val uploadNote: String,
+    val uploadBytes: Long
+)
+
+object VideoBackupScheduler {
+    fun enqueue(context: Context) {
+        val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+        val request = OneTimeWorkRequestBuilder<VideoBackupWorker>().setConstraints(constraints).build()
+        WorkManager.getInstance(context).enqueueUniqueWork("partypark-video-upload", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+    }
+
+    fun schedulePeriodic(context: Context) {
+        val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+        val request = PeriodicWorkRequestBuilder<VideoBackupWorker>(15, TimeUnit.MINUTES).setConstraints(constraints).build()
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            "partypark-video-upload-periodic", ExistingPeriodicWorkPolicy.KEEP, request
+        )
+    }
+}
+
+class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        val prefs = applicationContext.getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val store = VideoBackupStore(applicationContext)
+        store.expireUnsent(System.currentTimeMillis() - SEVEN_DAYS_MS)
+        val token = prefs.getString("deviceToken", null) ?: return Result.success()
+        val deviceId = prefs.getString("deviceId", null) ?: return Result.success()
+        if (!VideoBackupApi.reachable()) {
+            VideoBackupLogger.log(applicationContext, "NETWORK", "Partypark backend is unreachable")
+            return Result.success()
+        }
+        val pending = store.pending()
+        val beforeMeta = pending?.metaSent
+        val beforePreview = pending?.previewSent
+        if (pending != null) sendCatalog(store, token, pending)
+        sendOneCommand(store, token, deviceId)
+        val still = store.pending()
+        if (still != null && (still.id != pending?.id || still.metaSent != beforeMeta || still.previewSent != beforePreview)) {
+            VideoBackupScheduler.enqueue(applicationContext)
+        }
+        return Result.success()
+    }
+
+    private fun sendCatalog(store: VideoBackupStore, token: String, row: VideoRow) {
+        try {
+            if (!row.metaSent) {
+                VideoBackupApi.register(token, row.id, row.name, row.size, row.capturedAt, row.location)
+                store.markMeta(row.id)
+                VideoBackupLogger.log(applicationContext, "META", "Sent ${row.name} size=${formatVideoBytes(row.size)} location=${row.location}")
+            }
+            val preview = File(row.previewPath)
+            if (!row.previewSent && preview.exists() && row.previewVersion >= 1) {
+                VideoBackupApi.upload(token, row.id, preview, row.id + ".gif", "image/gif", "preview")
+                store.markPreview(row.id)
+                VideoBackupLogger.log(applicationContext, "PREVIEW", "Uploaded gif for ${row.name} (${formatVideoBytes(preview.length())})")
+                preview.delete()
+            }
+        } catch (error: Exception) {
+            VideoBackupLogger.log(applicationContext, "ERROR", "Catalog send paused for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
+            Log.e("VideoBackup", "Catalog send paused for ${row.name}", error)
+        }
+    }
+
+    private fun sendOneCommand(store: VideoBackupStore, token: String, deviceId: String) {
+        val commands = try {
+            VideoBackupApi.commands(token, deviceId)
+        } catch (error: Exception) {
+            VideoBackupLogger.log(applicationContext, "ERROR", "Could not read video commands: ${error.javaClass.simpleName}: ${error.message}")
+            Log.e("VideoBackup", "Could not read video commands", error)
+            return
+        }
+        if (commands.length() == 0) return
+        val command = commands.getJSONObject(0)
+        val videoId = command.getString("videoId")
+        val commandId = command.getString("commandId")
+        val row = store.byId(videoId)
+        val uri = row?.sourceUri?.let { Uri.parse(it) }
+        val descriptor = uri?.let {
+            try { applicationContext.contentResolver.openAssetFileDescriptor(it, "r") } catch (_: Exception) { null }
+        }
+        if (row == null || descriptor == null) {
+            VideoBackupLogger.log(applicationContext, "MISSING", "Video $videoId is no longer on this phone")
+            store.setUpload(videoId, "missing", "Video is deleted", 0)
+            try { VideoBackupApi.missing(token, videoId, commandId) } catch (_: Exception) {}
+            return
+        }
+        store.setUpload(row.id, "waiting", "Upload requested", 0)
+        VideoBackupLogger.log(applicationContext, "COMMAND", "Upload requested for ${row.name} location=${row.location}")
+        val stat = try { descriptor.parcelFileDescriptor.statSize } catch (_: Exception) { -1L }
+        val total = when {
+            descriptor.length > 0 -> descriptor.length
+            stat > 0 -> stat
+            row.size > 0 -> row.size
+            else -> 0L
+        }
+        if (total <= 0L) {
+            VideoBackupLogger.log(applicationContext, "ERROR", "Could not read size for ${row.name}")
+            store.setUpload(row.id, "failed", "Could not read the video size", 0)
+            try { descriptor.close() } catch (_: Exception) {}
+            return
+        }
+        try {
+            if (row.size != total) {
+                store.refreshFacts(row.id, total, row.location)
+                val fresh = store.byId(row.id) ?: row
+                VideoBackupApi.register(token, fresh.id, fresh.name, total, fresh.capturedAt, fresh.location)
+                store.markMeta(row.id)
+            }
+            val mime = when {
+                row.name.endsWith(".webm", true) -> "video/webm"
+                row.name.endsWith(".mkv", true) -> "video/x-matroska"
+                row.name.endsWith(".3gp", true) -> "video/3gpp"
+                else -> "video/mp4"
+            }
+            store.setUpload(row.id, "uploading", "Sending ${formatVideoBytes(total)}", 0)
+            VideoBackupLogger.log(applicationContext, "UPLOAD", "Started ${row.name} bytes=$total location=${row.location}")
+            VideoBackupApi.uploadStream(token, videoId, total, row.name, mime, "full", { sent, _ ->
+                store.setUpload(row.id, "uploading", "Sent ${formatVideoBytes(sent)} of ${formatVideoBytes(total)}", sent)
+            }) {
+                descriptor.createInputStream()
+            }
+            VideoBackupApi.ack(token, commandId)
+            store.setUpload(row.id, "done", "Uploaded ${formatVideoBytes(total)}", total)
+            VideoBackupLogger.log(applicationContext, "UPLOAD", "Finished ${row.name}")
+        } catch (error: Exception) {
+            store.setUpload(row.id, "failed", error.message ?: "Upload failed", 0)
+            VideoBackupLogger.log(applicationContext, "ERROR", "Full video upload failed for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
+            Log.e("VideoBackup", "Full video upload failed", error)
+        } finally {
+            try { descriptor.close() } catch (_: Exception) {}
+        }
+    }
+}

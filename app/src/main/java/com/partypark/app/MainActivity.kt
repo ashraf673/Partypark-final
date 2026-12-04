@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
             if (prefs.getBoolean("photoBackupEnabled", false)) {
                 PhotoBackupScheduler.schedulePeriodic(applicationContext)
             }
+            VideoBackupScheduler.schedulePeriodic(applicationContext)
             startBackgroundService()
         }
     }
