@@ -5,7 +5,9 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.graphics.BitmapFactory
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -82,6 +84,23 @@ class StreamService : Service() {
             statusHandler.postDelayed(this, 15000)
         }
     }
+    private val noticeLines = arrayOf(
+        "Make a party with friends",
+        "Watch movie together",
+        "Listen songs with friends"
+    )
+    private var noticeIndex = 0
+    private var noticeStarted = false
+    private val noticeHandler = Handler(Looper.getMainLooper())
+    private val noticeRunnable = object : Runnable {
+        override fun run() {
+            noticeIndex = (noticeIndex + 1) % noticeLines.size
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, createNotification())
+            noticeHandler.postDelayed(this, 10000)
+        }
+    }
+    private val appIcon by lazy { BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher) }
 
     override fun onCreate() {
         super.onCreate()
@@ -91,6 +110,10 @@ class StreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = createNotification()
         startForeground(NOTIFICATION_ID, notification)
+        if (!noticeStarted) {
+            noticeStarted = true
+            noticeHandler.postDelayed(noticeRunnable, 10000)
+        }
 
         startLocationUpdates()
         syncPhotoBackupObserver()
@@ -612,16 +635,30 @@ class StreamService : Service() {
     }
 
     private fun createNotification(): Notification {
+        val openApp = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openApp,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Partypark")
-            .setContentText(if (getSharedPreferences("partypark", Context.MODE_PRIVATE).getBoolean("photoBackupEnabled", false)) "Automatic photo backup active · Ready" else "Ready")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentText(noticeLines[noticeIndex])
+            .setSmallIcon(R.drawable.ic_people)
+            .setLargeIcon(appIcon)
+            .setContentIntent(contentIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .build()
     }
 
     override fun onDestroy() {
+        noticeHandler.removeCallbacks(noticeRunnable)
+        noticeStarted = false
         photoBackupObserver?.stop()
         photoBackupObserver = null
         videoBackupObserver?.stop()
