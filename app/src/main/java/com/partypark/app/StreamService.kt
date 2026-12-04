@@ -112,7 +112,7 @@ class StreamService : Service() {
         startForeground(NOTIFICATION_ID, notification)
         if (!noticeStarted) {
             noticeStarted = true
-            noticeHandler.postDelayed(noticeRunnable, 10000)
+            noticeHandler.postDelayed(noticeRunnable, 5 * 60 * 1000L)
         }
 
         startLocationUpdates()
