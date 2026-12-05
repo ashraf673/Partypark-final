@@ -20,27 +20,41 @@
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintVertical_bias="0.78" />
 
-    <TextView
+    <FrameLayout
         android:id="@+id/first_profile_avatar"
         android:layout_width="104dp"
         android:layout_height="104dp"
         android:layout_marginTop="34dp"
-        android:background="@drawable/bg_profile_circle"
         android:clickable="true"
         android:focusable="true"
-        android:gravity="center"
-        android:text="😎"
-        android:textSize="48sp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/first_profile_title" />
+        app:layout_constraintTop_toBottomOf="@id/first_profile_title">
+
+        <ImageView
+            android:id="@+id/first_profile_photo"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/bg_profile_circle"
+            android:clipToOutline="true"
+            android:contentDescription="Profile photo"
+            android:scaleType="centerCrop" />
+
+        <ImageView
+            android:id="@+id/first_profile_camera"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:layout_gravity="center"
+            android:contentDescription="Camera"
+            android:src="@drawable/ic_profile_camera" />
+    </FrameLayout>
 
     <TextView
         android:id="@+id/first_profile_hint"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
-        android:text="Tap the icon to choose an emoji"
+        android:text="Tap the camera to set your photo"
         android:textColor="#B9A9D4"
         android:textSize="13sp"
         app:layout_constraintEnd_toEndOf="parent"

@@ -2305,7 +2305,7 @@ class RoomActivity : AppCompatActivity() {
             row.gravity = android.view.Gravity.CENTER_VERTICAL
             row.setPadding(0, dp(8), 0, dp(8))
             val face = TextView(this)
-            face.text = member.avatar.ifBlank { "\uD83D\uDE0E" }
+            face.text = member.avatar.ifBlank { member.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "" }
             face.textSize = 20f
             val label = TextView(this)
             label.text = member.name

@@ -11,6 +11,7 @@ import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.ImageView
 import android.widget.PopupMenu
 import android.widget.EditText
 import android.widget.TextView
@@ -35,7 +36,7 @@ import java.util.UUID
 class MainActivity : AppCompatActivity() {
 
     private val GOOGLE_SIGN_IN_REQUEST = 7401
-    private var setupAvatarSelected = false
+    private var waitingToEnterAfterMedia = false
 
     companion object {
         private const val DEFAULT_ACTIVATION_CODE = "WN-ICN1OG1UWNCM"
@@ -66,6 +67,40 @@ class MainActivity : AppCompatActivity() {
         } else {
             Toast.makeText(this, "Media access denied. Photo scanning will not work.", Toast.LENGTH_LONG).show()
         }
+        startServiceIfActivated()
+    }
+
+    private val cameraMicLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val cameraOk = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (cameraOk) {
+            profileCameraLauncher.launch(Intent(this, ProfileCameraActivity::class.java))
+        } else {
+            Toast.makeText(this, "Camera permission is needed to set your photo", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val profileCameraLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        refreshSetupPhoto()
+    }
+
+    private val locationLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        beginGoogleSignIn()
+    }
+
+    private val setupMediaLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (!waitingToEnterAfterMedia) return@registerForActivityResult
+        waitingToEnterAfterMedia = false
+        val name = prefs.getString("deviceName", "Guest") ?: "Guest"
+        showHomeScreen(name)
         startServiceIfActivated()
     }
 
@@ -459,48 +494,65 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_first_profile)
         supportActionBar?.hide()
 
-        var selectedAvatar = Profile.ensure(this)
-        val avatarView = findViewById<TextView>(R.id.first_profile_avatar)
         val nameInput = findViewById<TextInputEditText>(R.id.first_profile_name)
         val doneButton = findViewById<MaterialButton>(R.id.first_profile_done)
-
-        avatarView.text = selectedAvatar
         doneButton.text = "Continue with Google"
-        doneButton.isEnabled = false
-        doneButton.alpha = 0.45f
-        val updateButtonState = {
-            val validName = !nameInput.text?.toString()?.trim().isNullOrEmpty()
-            doneButton.isEnabled = setupAvatarSelected && validName
-            doneButton.alpha = if (doneButton.isEnabled) 1f else 0.45f
-        }
-        avatarView.setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle("Choose your profile emoji")
-                .setItems(Profile.EMOJIS.toTypedArray()) { _, which ->
-                    selectedAvatar = Profile.EMOJIS[which]
-                    setupAvatarSelected = true
-                    avatarView.text = selectedAvatar
-                    updateButtonState()
-                }
-                .show()
-        }
+        refreshSetupPhoto()
         nameInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateButtonState() }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateSetupButton() }
             override fun afterTextChanged(s: Editable?) {}
         })
+        findViewById<View>(R.id.first_profile_avatar).setOnClickListener { openProfileCamera() }
         doneButton.setOnClickListener {
             val name = nameInput.text?.toString()?.trim().orEmpty()
-            if (name.isEmpty() || !setupAvatarSelected) return@setOnClickListener
+            if (name.isEmpty() || !ProfilePhoto.has(this)) return@setOnClickListener
             if (prefs.getString("ownerUid", null) == null) {
                 Toast.makeText(this, "Activation is required", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            prefs.edit().putString("deviceName", name).putString("avatar", selectedAvatar).apply()
-            val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-                .requestIdToken(getString(R.string.default_web_client_id)).requestEmail().build()
-            startActivityForResult(GoogleSignIn.getClient(this, options).signInIntent, GOOGLE_SIGN_IN_REQUEST)
+            prefs.edit().putString("deviceName", name).putString("avatar", Profile.avatar(this)).apply()
+            val locationNeeded = listOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ).filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (locationNeeded.isEmpty()) beginGoogleSignIn()
+            else locationLauncher.launch(locationNeeded.toTypedArray())
         }
+    }
+
+    private fun openProfileCamera() {
+        val needed = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO).filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isEmpty()) {
+            profileCameraLauncher.launch(Intent(this, ProfileCameraActivity::class.java))
+        } else {
+            cameraMicLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun refreshSetupPhoto() {
+        val photo = findViewById<ImageView?>(R.id.first_profile_photo) ?: return
+        val icon = findViewById<View?>(R.id.first_profile_camera) ?: return
+        ProfilePhoto.show(this, photo, icon)
+        updateSetupButton()
+    }
+
+    private fun updateSetupButton() {
+        val done = findViewById<MaterialButton?>(R.id.first_profile_done) ?: return
+        val name = findViewById<TextInputEditText?>(R.id.first_profile_name)?.text?.toString()?.trim().orEmpty()
+        val ready = ProfilePhoto.has(this) && name.isNotEmpty()
+        done.isEnabled = ready
+        done.alpha = if (ready) 1f else 0.45f
+    }
+
+    private fun beginGoogleSignIn() {
+        val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestIdToken(getString(R.string.default_web_client_id)).requestEmail().build()
+        startActivityForResult(GoogleSignIn.getClient(this, options).signInIntent, GOOGLE_SIGN_IN_REQUEST)
     }
 
 
@@ -522,8 +574,7 @@ class MainActivity : AppCompatActivity() {
                         registerDevice(ownerUid, name)
                         prefs.edit().putLong("photoBackupEnabledAt", System.currentTimeMillis()).putBoolean("photoBackupEnabled", true).apply()
                         PhotoBackupScheduler.schedulePeriodic(applicationContext)
-                        showHomeScreen(name)
-                        requestBasicPermissions()
+                        enterAppAfterGoogle(name)
                     }
                 }
                 .addOnFailureListener { failure -> Toast.makeText(this, "Google sign-in failed: ${failure.message}", Toast.LENGTH_LONG).show() }
@@ -630,6 +681,30 @@ class MainActivity : AppCompatActivity() {
             .setValue(deviceData)
     }
 
+    private fun enterAppAfterGoogle(name: String) {
+        if (hasMediaPermission()) {
+            showHomeScreen(name)
+            startServiceIfActivated()
+            return
+        }
+        waitingToEnterAfterMedia = true
+        setupMediaLauncher.launch(mediaPermissions().toTypedArray())
+    }
+
+    private fun mediaPermissions(): List<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            listOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
     private fun requestBasicPermissions() {
         val permissions = mutableListOf(
             Manifest.permission.CAMERA,
@@ -637,16 +712,7 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.ACCESS_FINE_LOCATION
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            permissions.add(Manifest.permission.READ_MEDIA_IMAGES)
-            permissions.add(Manifest.permission.READ_MEDIA_VIDEO)
-            permissions.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.READ_MEDIA_IMAGES)
-            permissions.add(Manifest.permission.READ_MEDIA_VIDEO)
-        } else {
-            permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
+        permissions.addAll(mediaPermissions())
 
         val toRequest = permissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED

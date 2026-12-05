@@ -12,7 +12,7 @@ object PersonalAccountSync {
         val roomNames = prefs.all.filterKeys { it.startsWith("roomName_") }.mapValues { it.value?.toString().orEmpty() }
         val payload = mapOf(
             "schemaVersion" to 1, "updatedAt" to System.currentTimeMillis(),
-            "profile" to mapOf("name" to (prefs.getString("deviceName", "Guest") ?: "Guest"), "avatar" to (prefs.getString("avatar", "") ?: ""), "email" to (prefs.getString("personalEmail", "") ?: "")),
+            "profile" to mapOf("name" to (prefs.getString("deviceName", "Guest") ?: "Guest"), "avatar" to Profile.avatar(context), "email" to (prefs.getString("personalEmail", "") ?: "")),
             "playlistsJson" to (prefs.getString("playlists_json", "[]") ?: "[]"),
             "joinedRooms" to (prefs.getString("joinedRooms", "") ?: ""), "roomNames" to roomNames
         )
@@ -28,7 +28,9 @@ object PersonalAccountSync {
             snapshot.child("playlistsJson").getValue(String::class.java)?.let { editor.putString("playlists_json", it) }
             snapshot.child("joinedRooms").getValue(String::class.java)?.let { editor.putString("joinedRooms", it) }
             snapshot.child("profile").child("name").getValue(String::class.java)?.let { editor.putString("deviceName", it) }
-            snapshot.child("profile").child("avatar").getValue(String::class.java)?.let { editor.putString("avatar", it) }
+            if (!ProfilePhoto.has(context)) {
+                snapshot.child("profile").child("avatar").getValue(String::class.java)?.let { editor.putString("avatar", it) }
+            }
             for (room in snapshot.child("roomNames").children) {
                 val key = room.key ?: continue
                 room.getValue(String::class.java)?.let { editor.putString(key, it) }

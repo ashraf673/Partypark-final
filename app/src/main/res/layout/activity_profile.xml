@@ -23,15 +23,30 @@
         android:textSize="28sp"
         android:textStyle="bold" />
 
-    <TextView
+    <FrameLayout
         android:id="@+id/profile_avatar"
         android:layout_width="96dp"
         android:layout_height="96dp"
         android:layout_gravity="center_horizontal"
-        android:layout_marginTop="24dp"
-        android:background="#2d1b4e"
-        android:gravity="center"
-        android:textSize="42sp" />
+        android:layout_marginTop="24dp">
+
+        <ImageView
+            android:id="@+id/profile_photo"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/bg_profile_circle"
+            android:clipToOutline="true"
+            android:contentDescription="Profile photo"
+            android:scaleType="centerCrop" />
+
+        <ImageView
+            android:id="@+id/profile_camera"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_gravity="center"
+            android:contentDescription="Camera"
+            android:src="@drawable/ic_profile_camera" />
+    </FrameLayout>
 
     <com.google.android.material.button.MaterialButton
         android:id="@+id/change_avatar"
