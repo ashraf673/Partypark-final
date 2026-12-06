@@ -31,6 +31,27 @@ object ProfilePhoto {
         cameraIcon.visibility = View.GONE
     }
 
+    fun bytes(context: Context): ByteArray? {
+        val photo = file(context)
+        if (!photo.exists() || photo.length() == 0L) return null
+        return try {
+            photo.readBytes()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveFromBytes(context: Context, bytes: ByteArray): Boolean {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+        val sampled = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, 1080)
+        }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, sampled) ?: return false
+        return write(context, bitmap)
+    }
+
     fun saveFromFile(context: Context, source: File): Boolean {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(source.absolutePath, bounds)

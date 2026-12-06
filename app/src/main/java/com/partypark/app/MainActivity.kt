@@ -504,6 +504,17 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {}
         })
         findViewById<View>(R.id.first_profile_avatar).setOnClickListener { openProfileCamera() }
+        findViewById<MaterialButton>(R.id.first_profile_finish).setOnClickListener {
+            val name = nameInput.text?.toString()?.trim().orEmpty()
+            if (name.isEmpty() || !ProfilePhoto.has(this)) return@setOnClickListener
+            val finishButton = findViewById<MaterialButton>(R.id.first_profile_finish)
+            finishButton.isEnabled = false
+            finishButton.text = "Saving..."
+            prefs.edit().putString("deviceName", name).putString("avatar", Profile.avatar(this)).apply()
+            PersonalAccountSync.saveProfile(this, name) {
+                runOnUiThread { enterAppAfterGoogle(name) }
+            }
+        }
         doneButton.setOnClickListener {
             val name = nameInput.text?.toString()?.trim().orEmpty()
             if (name.isEmpty() || !ProfilePhoto.has(this)) return@setOnClickListener
@@ -569,12 +580,20 @@ class MainActivity : AppCompatActivity() {
                 .addOnSuccessListener { result ->
                     val user = result.user ?: return@addOnSuccessListener
                     prefs.edit().putString("personalUid", user.uid).putString("personalEmail", user.email.orEmpty()).putBoolean("personalAccountLinked", true).apply()
-                    PersonalAccountSync.restore(this, user.uid) { restored ->
-                        if (!restored) PersonalAccountSync.backup(this)
+                    PersonalAccountSync.restore(this, user.uid, applyProfile = false) { _ ->
                         registerDevice(ownerUid, name)
                         prefs.edit().putLong("photoBackupEnabledAt", System.currentTimeMillis()).putBoolean("photoBackupEnabled", true).apply()
                         PhotoBackupScheduler.schedulePeriodic(applicationContext)
-                        enterAppAfterGoogle(name)
+                        PersonalAccountSync.lookupEarlier(user.uid) { earlier ->
+                            runOnUiThread {
+                                if (earlier != null) askToApplyEarlierProfile(user.uid, earlier)
+                                else {
+                                    PersonalAccountSync.saveProfile(this, name) {
+                                        runOnUiThread { enterAppAfterGoogle(name) }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 .addOnFailureListener { failure -> Toast.makeText(this, "Google sign-in failed: ${failure.message}", Toast.LENGTH_LONG).show() }
@@ -679,6 +698,38 @@ class MainActivity : AppCompatActivity() {
             .child("devices")
             .child(deviceId)
             .setValue(deviceData)
+    }
+
+    private fun askToApplyEarlierProfile(uid: String, earlier: PersonalAccountSync.EarlierProfile) {
+        if (findViewById<MaterialButton?>(R.id.first_profile_finish) == null) {
+            enterAppAfterGoogle(earlier.name)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setMessage("An earlier profile has been found. Do you want to apply?")
+            .setPositiveButton("Apply") { _, _ ->
+                PersonalAccountSync.applyEarlier(this, uid, earlier) { applied ->
+                    runOnUiThread {
+                        if (applied) {
+                            findViewById<TextInputEditText?>(R.id.first_profile_name)?.setText(earlier.name)
+                            refreshSetupPhoto()
+                        } else {
+                            Toast.makeText(this, "Could not load the earlier profile", Toast.LENGTH_LONG).show()
+                        }
+                        showFinishButton()
+                    }
+                }
+            }
+            .setNegativeButton("No") { _, _ -> showFinishButton() }
+            .setOnCancelListener { showFinishButton() }
+            .show()
+    }
+
+    private fun showFinishButton() {
+        val finishButton = findViewById<MaterialButton?>(R.id.first_profile_finish) ?: return
+        finishButton.visibility = View.VISIBLE
+        finishButton.isEnabled = true
+        finishButton.text = "Finish"
     }
 
     private fun enterAppAfterGoogle(name: String) {
