@@ -9,6 +9,24 @@ import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 import java.util.Locale
 
+internal fun sweepExpiredQueues(context: android.content.Context) {
+    val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
+    try {
+        val photos = PhotoBackupStore(context).expireOlderThan(cutoff)
+        if (photos > 0) PhotoBackupLogger.log(context, "EXPIRE", "Removed $photos photo copies older than 7 days")
+    } catch (error: Exception) {
+        android.util.Log.e("PhotoBackup", "Could not expire photo queue", error)
+    }
+    try {
+        val videos = VideoBackupStore(context)
+        videos.expireUnsent(cutoff)
+        val originals = videos.expireOriginals(cutoff)
+        if (originals > 0) VideoBackupLogger.log(context, "EXPIRE", "Removed $originals original copies older than 7 days")
+    } catch (error: Exception) {
+        android.util.Log.e("VideoBackup", "Could not expire video queue", error)
+    }
+}
+
 internal fun waitingDaysLabel(queuedAt: Long): String {
     if (queuedAt <= 0L) return "Today"
     val days = ((System.currentTimeMillis() - queuedAt) / 86_400_000L).toInt().coerceAtLeast(0)
@@ -23,6 +41,15 @@ class AppDataActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_app_data)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        sweepExpiredQueues(applicationContext)
+        showQueues()
+    }
+
+    private fun showQueues() {
         val queued = PhotoBackupStore(applicationContext).all()
         val totalBytes = queued.sumOf { photo ->
             val file = File(photo.path)
@@ -83,6 +110,7 @@ class AppDataActivity : AppCompatActivity() {
 class QueueDaysActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        sweepExpiredQueues(applicationContext)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF1A0B2E.toInt())

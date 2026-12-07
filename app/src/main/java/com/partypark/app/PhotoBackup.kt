@@ -248,7 +248,7 @@ internal class PhotoBackupStore(context: Context) :
     }
 
     @Synchronized fun expireOlderThan(cutoff: Long): Int {
-        val old = all().filter { it.queuedAt in 1 until cutoff }
+        val old = all().filter { it.queuedAt in 1..cutoff }
         if (old.isEmpty()) return 0
         val db = writableDatabase
         db.beginTransaction()

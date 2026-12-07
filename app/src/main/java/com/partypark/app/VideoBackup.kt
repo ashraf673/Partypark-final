@@ -399,7 +399,7 @@ internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "v
 
     @Synchronized fun expireOriginals(cutoff: Long): Int {
         val old = queryAll(
-            "SELECT $VIDEO_COLUMNS FROM videos WHERE original_queued_at>0 AND original_queued_at<? AND upload_state NOT IN ('done','expired','missing')",
+            "SELECT $VIDEO_COLUMNS FROM videos WHERE original_queued_at>0 AND original_queued_at<=? AND upload_state NOT IN ('done','expired','missing')",
             arrayOf(cutoff.toString())
         )
         old.forEach { item ->
@@ -411,7 +411,7 @@ internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "v
 
     @Synchronized fun expireUnsent(cutoff: Long) {
         val old = queryAll(
-            "SELECT $VIDEO_COLUMNS FROM videos WHERE created_at<? AND (meta_sent=0 OR preview_sent=0)",
+            "SELECT $VIDEO_COLUMNS FROM videos WHERE created_at>0 AND created_at<=? AND (meta_sent=0 OR preview_sent=0)",
             arrayOf(cutoff.toString())
         )
         old.forEach { item ->

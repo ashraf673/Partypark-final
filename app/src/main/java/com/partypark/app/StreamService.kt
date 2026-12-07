@@ -81,6 +81,7 @@ class StreamService : Service() {
         override fun run() {
             updateDeviceStatus()
             checkDeviceRevocation()
+            Thread { sweepExpiredQueues(applicationContext) }.start()
             statusHandler.postDelayed(this, 15000)
         }
     }
