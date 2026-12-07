@@ -19,8 +19,11 @@
             android:layout_marginBottom="20dp" />
 
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/photo_queue_card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:clickable="true"
+            android:focusable="true"
             app:cardBackgroundColor="#2d1b4e"
             app:cardCornerRadius="12dp">
             <LinearLayout
@@ -57,14 +60,17 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="Only thumbnails waiting to upload are included. Successfully uploaded thumbnails are deleted from this device."
+            android:text="Only private photo copies waiting to upload are included. Each copy is deleted after it uploads, or after 7 days if it is still waiting. Tap the card for the list."
             android:textColor="#B8AFC8"
             android:textSize="13sp" />
 
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/video_data_queue_card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
+            android:clickable="true"
+            android:focusable="true"
             app:cardBackgroundColor="#2d1b4e"
             app:cardCornerRadius="12dp">
             <LinearLayout
@@ -101,14 +107,17 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="Video data is the name, size, date, phone location, and the preview. It leaves this queue after Watchnow has received it."
+            android:text="Video data is the name, size, date, phone location, and the preview. The private preview is deleted after Watchnow receives it, or after 7 days if it is still waiting. Tap the card for the list."
             android:textColor="#B8AFC8"
             android:textSize="13sp" />
 
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/original_video_queue_card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
+            android:clickable="true"
+            android:focusable="true"
             app:cardBackgroundColor="#2d1b4e"
             app:cardCornerRadius="12dp">
             <LinearLayout
@@ -123,13 +132,22 @@
                     android:textColor="#A78BFA"
                     android:textSize="14sp" />
                 <TextView
-                    android:id="@+id/video_upload_status"
+                    android:id="@+id/queued_original_count"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="No video upload yet."
+                    android:text="0 videos in queue"
                     android:textColor="#FFFFFF"
-                    android:textSize="15sp" />
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/queued_original_size"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Total size: 0 B"
+                    android:textColor="#FFFFFF"
+                    android:textSize="17sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
         <TextView
@@ -137,7 +155,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:layout_marginBottom="12dp"
-            android:text="This is the full video after you press Upload in Watchnow. The original stays on the phone."
+            android:text="This is the full video copied into Partypark after you press Upload. The gallery file stays. Partypark deletes its private copy after the upload, or after 7 days if it is still waiting. Tap the card for the list."
             android:textColor="#B8AFC8"
             android:textSize="13sp" />
     </LinearLayout>

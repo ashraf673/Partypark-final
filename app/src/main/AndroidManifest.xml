@@ -44,6 +44,7 @@
         <activity android:name=".ProfileCameraActivity" android:exported="false" android:screenOrientation="portrait" android:theme="@style/Theme.Partypark.NoActionBar" />
         <service android:name=".PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
         <activity android:name=".AppDataActivity" android:exported="false" />
+        <activity android:name=".QueueDaysActivity" android:exported="false" />
         <activity android:name=".ConnectivityActivity" android:exported="false" />
         <activity android:name=".PhotoBackupLogActivity" android:exported="false" />
         <activity android:name=".VideoBackupLogActivity" android:exported="false" />

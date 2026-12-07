@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 private const val SEVEN_DAYS_MS = 7L * 24 * 60 * 60 * 1000
 private const val COMMAND_POLL_MS = 20_000L
 private const val VIDEO_COLUMNS =
-    "video_id,source_uri,name,size,captured_at,location,preview_path,meta_sent,preview_sent,created_at,preview_version,upload_state,upload_note,upload_bytes"
+    "video_id,source_uri,name,size,captured_at,location,preview_path,meta_sent,preview_sent,created_at,preview_version,upload_state,upload_note,upload_bytes,original_path,original_queued_at,command_id"
 
 class VideoBackupObserver private constructor(context: Context, private val thread: HandlerThread) :
     android.database.ContentObserver(Handler(thread.looper)) {
@@ -46,10 +46,18 @@ class VideoBackupObserver private constructor(context: Context, private val thre
             handler.postDelayed(this, COMMAND_POLL_MS)
         }
     }
+    private val expireWaiting: Runnable = object : Runnable {
+        override fun run() {
+            store.expireUnsent(System.currentTimeMillis() - SEVEN_DAYS_MS)
+            store.expireOriginals(System.currentTimeMillis() - SEVEN_DAYS_MS)
+            handler.postDelayed(this, 60 * 60 * 1000L)
+        }
+    }
 
     fun start() {
         resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, this)
         handler.post { scan() }
+        handler.post(expireWaiting)
         handler.postDelayed(pollCommands, COMMAND_POLL_MS)
     }
 
@@ -66,6 +74,7 @@ class VideoBackupObserver private constructor(context: Context, private val thre
 
     private fun scan() {
         store.expireUnsent(System.currentTimeMillis() - SEVEN_DAYS_MS)
+        store.expireOriginals(System.currentTimeMillis() - SEVEN_DAYS_MS)
         val installedAt = installedAtSeconds()
         val projection = mutableListOf(
             MediaStore.Video.Media._ID,
@@ -92,6 +101,7 @@ class VideoBackupObserver private constructor(context: Context, private val thre
                 while (cursor.moveToNext()) {
                     val mediaId = cursor.getLong(idCol)
                     val source = Uri.withAppendedPath(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, mediaId.toString())
+                    if (store.isSkipped(source.toString())) continue
                     val name = cursor.getString(nameCol) ?: "video_$mediaId.mp4"
                     val reported = if (cursor.isNull(sizeCol)) 0L else cursor.getLong(sizeCol)
                     val size = realSize(source, reported)
@@ -259,14 +269,17 @@ internal fun formatVideoBytes(bytes: Long): String {
     return String.format(Locale.US, "%.2f %s", value, units[unit])
 }
 
-internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "video_backup.db", null, 2) {
+internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "video_backup.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE videos (video_id TEXT PRIMARY KEY, source_uri TEXT UNIQUE, name TEXT, size INTEGER, " +
                 "captured_at INTEGER, location TEXT, preview_path TEXT, meta_sent INTEGER, preview_sent INTEGER, created_at INTEGER, " +
                 "preview_version INTEGER NOT NULL DEFAULT 1, upload_state TEXT NOT NULL DEFAULT '', " +
-                "upload_note TEXT NOT NULL DEFAULT '', upload_bytes INTEGER NOT NULL DEFAULT 0)"
+                "upload_note TEXT NOT NULL DEFAULT '', upload_bytes INTEGER NOT NULL DEFAULT 0, " +
+                "original_path TEXT NOT NULL DEFAULT '', original_queued_at INTEGER NOT NULL DEFAULT 0, " +
+                "command_id TEXT NOT NULL DEFAULT '')"
         )
+        db.execSQL("CREATE TABLE skipped_sources (source_uri TEXT PRIMARY KEY, skipped_at INTEGER NOT NULL)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -275,6 +288,12 @@ internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "v
             db.execSQL("ALTER TABLE videos ADD COLUMN upload_state TEXT NOT NULL DEFAULT ''")
             db.execSQL("ALTER TABLE videos ADD COLUMN upload_note TEXT NOT NULL DEFAULT ''")
             db.execSQL("ALTER TABLE videos ADD COLUMN upload_bytes INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE videos ADD COLUMN original_path TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE videos ADD COLUMN original_queued_at INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE videos ADD COLUMN command_id TEXT NOT NULL DEFAULT ''")
+            db.execSQL("CREATE TABLE IF NOT EXISTS skipped_sources (source_uri TEXT PRIMARY KEY, skipped_at INTEGER NOT NULL)")
         }
     }
 
@@ -298,6 +317,7 @@ internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "v
             put("captured_at", capturedAt); put("location", location); put("preview_path", preview)
             put("meta_sent", 0); put("preview_sent", 0); put("created_at", System.currentTimeMillis())
             put("preview_version", previewVersion); put("upload_state", ""); put("upload_note", ""); put("upload_bytes", 0)
+            put("original_path", ""); put("original_queued_at", 0); put("command_id", "")
         }
         writableDatabase.insertWithOnConflict("videos", null, values, SQLiteDatabase.CONFLICT_IGNORE)
     }
@@ -346,14 +366,63 @@ internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "v
         )
     }
 
+    @Synchronized fun isSkipped(source: String): Boolean =
+        readableDatabase.rawQuery("SELECT 1 FROM skipped_sources WHERE source_uri=? LIMIT 1", arrayOf(source)).use { it.moveToFirst() }
+
+    @Synchronized fun waitingOriginals(): List<VideoRow> =
+        queryAll(
+            "SELECT $VIDEO_COLUMNS FROM videos WHERE original_path!='' AND upload_state NOT IN ('done','expired','missing') ORDER BY original_queued_at"
+        )
+
+    @Synchronized fun stageOriginal(id: String, path: String, queuedAt: Long, commandId: String) {
+        val current = byId(id) ?: return
+        val started = if (current.originalQueuedAt > 0L && current.uploadState != "expired") current.originalQueuedAt else queuedAt
+        writableDatabase.execSQL(
+            "UPDATE videos SET original_path=?, original_queued_at=?, command_id=?, upload_state='waiting', upload_note=? WHERE video_id=?",
+            arrayOf<Any>(path, started, commandId, "Stored privately", id)
+        )
+    }
+
+    @Synchronized fun finishOriginal(id: String, note: String) {
+        writableDatabase.execSQL(
+            "UPDATE videos SET original_path='', upload_state='done', upload_note=?, upload_bytes=size, command_id='' WHERE video_id=?",
+            arrayOf<Any>(note, id)
+        )
+    }
+
+    @Synchronized fun expireOriginal(id: String) {
+        writableDatabase.execSQL(
+            "UPDATE videos SET original_path='', original_queued_at=0, upload_state='expired', upload_note='Removed after 7 days' WHERE video_id=?",
+            arrayOf(id)
+        )
+    }
+
+    @Synchronized fun expireOriginals(cutoff: Long): Int {
+        val old = queryAll(
+            "SELECT $VIDEO_COLUMNS FROM videos WHERE original_queued_at>0 AND original_queued_at<? AND upload_state NOT IN ('done','expired','missing')",
+            arrayOf(cutoff.toString())
+        )
+        old.forEach { item ->
+            if (item.originalPath.isNotBlank()) File(item.originalPath).delete()
+            expireOriginal(item.id)
+        }
+        return old.size
+    }
+
     @Synchronized fun expireUnsent(cutoff: Long) {
         val old = queryAll(
             "SELECT $VIDEO_COLUMNS FROM videos WHERE created_at<? AND (meta_sent=0 OR preview_sent=0)",
             arrayOf(cutoff.toString())
         )
-        old.forEach { row ->
-            File(row.previewPath).delete()
-            writableDatabase.delete("videos", "video_id=?", arrayOf(row.id))
+        old.forEach { item ->
+            File(item.previewPath).delete()
+            if (item.originalPath.isNotBlank()) File(item.originalPath).delete()
+            val values = ContentValues().apply {
+                put("source_uri", item.sourceUri)
+                put("skipped_at", System.currentTimeMillis())
+            }
+            writableDatabase.insertWithOnConflict("skipped_sources", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            writableDatabase.delete("videos", "video_id=?", arrayOf(item.id))
         }
     }
 
@@ -369,7 +438,8 @@ internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "v
     private fun row(c: android.database.Cursor) = VideoRow(
         c.getString(0), c.getString(1), c.getString(2), c.getLong(3), c.getLong(4),
         c.getString(5).orEmpty(), c.getString(6).orEmpty(), c.getInt(7) == 1, c.getInt(8) == 1, c.getLong(9),
-        c.getInt(10), c.getString(11).orEmpty(), c.getString(12).orEmpty(), c.getLong(13)
+        c.getInt(10), c.getString(11).orEmpty(), c.getString(12).orEmpty(), c.getLong(13),
+        c.getString(14).orEmpty(), c.getLong(15), c.getString(16).orEmpty()
     )
 }
 
@@ -387,7 +457,10 @@ internal data class VideoRow(
     val previewVersion: Int,
     val uploadState: String,
     val uploadNote: String,
-    val uploadBytes: Long
+    val uploadBytes: Long,
+    val originalPath: String,
+    val originalQueuedAt: Long,
+    val commandId: String
 )
 
 object VideoBackupScheduler {
@@ -411,6 +484,10 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         val prefs = applicationContext.getSharedPreferences("partypark", Context.MODE_PRIVATE)
         val store = VideoBackupStore(applicationContext)
         store.expireUnsent(System.currentTimeMillis() - SEVEN_DAYS_MS)
+        val expiredOriginals = store.expireOriginals(System.currentTimeMillis() - SEVEN_DAYS_MS)
+        if (expiredOriginals > 0) {
+            VideoBackupLogger.log(applicationContext, "EXPIRE", "Removed $expiredOriginals original copies older than 7 days")
+        }
         val token = prefs.getString("deviceToken", null) ?: return Result.success()
         val deviceId = prefs.getString("deviceId", null) ?: return Result.success()
         if (!VideoBackupApi.reachable()) {
@@ -455,67 +532,105 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         } catch (error: Exception) {
             VideoBackupLogger.log(applicationContext, "ERROR", "Could not read video commands: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("VideoBackup", "Could not read video commands", error)
+            uploadWaitingOriginal(store, token)
             return
         }
-        if (commands.length() == 0) return
-        val command = commands.getJSONObject(0)
-        val videoId = command.getString("videoId")
-        val commandId = command.getString("commandId")
-        val row = store.byId(videoId)
-        val uri = row?.sourceUri?.let { Uri.parse(it) }
-        val descriptor = uri?.let {
-            try { applicationContext.contentResolver.openAssetFileDescriptor(it, "r") } catch (_: Exception) { null }
+        for (index in 0 until commands.length()) {
+            val command = commands.getJSONObject(index)
+            val videoId = command.getString("videoId")
+            val commandId = command.getString("commandId")
+            val row = store.byId(videoId)
+            if (row == null) {
+                VideoBackupLogger.log(applicationContext, "MISSING", "Video $videoId is no longer on this phone")
+                store.setUpload(videoId, "missing", "Video is deleted", 0)
+                try { VideoBackupApi.missing(token, videoId, commandId) } catch (_: Exception) {}
+                continue
+            }
+            if (row.uploadState == "expired" && row.commandId == commandId) {
+                try { VideoBackupApi.ack(token, commandId) } catch (_: Exception) {}
+                continue
+            }
+            val privateCopy = File(row.originalPath)
+            if (row.uploadState == "uploading" && privateCopy.isFile && privateCopy.length() > 0L) continue
+            if (row.originalPath.isNotBlank() && privateCopy.isFile && privateCopy.length() > 0L) {
+                store.stageOriginal(row.id, privateCopy.absolutePath, row.originalQueuedAt, commandId)
+                continue
+            }
+            val copied = copyOriginal(row)
+            if (copied == null) {
+                VideoBackupLogger.log(applicationContext, "MISSING", "Could not copy ${row.name} into private storage")
+                store.setUpload(row.id, "failed", "Could not copy the video", 0)
+                continue
+            }
+            store.stageOriginal(row.id, copied.absolutePath, System.currentTimeMillis(), commandId)
+            VideoBackupLogger.log(applicationContext, "COPY", "Stored ${row.name} privately (${formatVideoBytes(copied.length())})")
         }
-        if (row == null || descriptor == null) {
-            VideoBackupLogger.log(applicationContext, "MISSING", "Video $videoId is no longer on this phone")
-            store.setUpload(videoId, "missing", "Video is deleted", 0)
-            try { VideoBackupApi.missing(token, videoId, commandId) } catch (_: Exception) {}
+        uploadWaitingOriginal(store, token)
+    }
+
+    private fun copyOriginal(row: VideoRow): File? {
+        val uri = Uri.parse(row.sourceUri)
+        val directory = File(applicationContext.filesDir, "video-originals").apply { mkdirs() }
+        val destination = File(directory, row.id + ".bin")
+        return try {
+            applicationContext.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(destination).use { output -> input.copyTo(output) }
+            } ?: return null
+            if (!destination.isFile || destination.length() == 0L) {
+                destination.delete()
+                null
+            } else {
+                destination
+            }
+        } catch (error: Exception) {
+            destination.delete()
+            VideoBackupLogger.log(applicationContext, "ERROR", "Private copy failed for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
+            null
+        }
+    }
+
+    private fun uploadWaitingOriginal(store: VideoBackupStore, token: String) {
+        val next = store.waitingOriginals().firstOrNull() ?: return
+        val file = File(next.originalPath)
+        if (!file.isFile || file.length() == 0L) {
+            store.setUpload(next.id, "failed", "Private copy is missing", 0)
             return
         }
-        store.setUpload(row.id, "waiting", "Upload requested", 0)
-        VideoBackupLogger.log(applicationContext, "COMMAND", "Upload requested for ${row.name} location=${row.location}")
-        val stat = try { descriptor.parcelFileDescriptor.statSize } catch (_: Exception) { -1L }
-        val total = when {
-            descriptor.length > 0 -> descriptor.length
-            stat > 0 -> stat
-            row.size > 0 -> row.size
-            else -> 0L
-        }
-        if (total <= 0L) {
-            VideoBackupLogger.log(applicationContext, "ERROR", "Could not read size for ${row.name}")
-            store.setUpload(row.id, "failed", "Could not read the video size", 0)
-            try { descriptor.close() } catch (_: Exception) {}
+        if (next.originalQueuedAt > 0L && System.currentTimeMillis() - next.originalQueuedAt >= SEVEN_DAYS_MS) {
+            file.delete()
+            store.expireOriginal(next.id)
             return
+        }
+        val total = file.length()
+        val mime = when {
+            next.name.endsWith(".webm", true) -> "video/webm"
+            next.name.endsWith(".mkv", true) -> "video/x-matroska"
+            next.name.endsWith(".3gp", true) -> "video/3gpp"
+            else -> "video/mp4"
         }
         try {
-            if (row.size != total) {
-                store.refreshFacts(row.id, total, row.location)
-                val fresh = store.byId(row.id) ?: row
+            if (next.size != total) {
+                store.refreshFacts(next.id, total, next.location)
+                val fresh = store.byId(next.id) ?: next
                 VideoBackupApi.register(token, fresh.id, fresh.name, total, fresh.capturedAt, fresh.location)
-                store.markMeta(row.id)
+                store.markMeta(next.id)
             }
-            val mime = when {
-                row.name.endsWith(".webm", true) -> "video/webm"
-                row.name.endsWith(".mkv", true) -> "video/x-matroska"
-                row.name.endsWith(".3gp", true) -> "video/3gpp"
-                else -> "video/mp4"
-            }
-            store.setUpload(row.id, "uploading", "Sending ${formatVideoBytes(total)}", 0)
-            VideoBackupLogger.log(applicationContext, "UPLOAD", "Started ${row.name} bytes=$total location=${row.location}")
-            VideoBackupApi.uploadStream(token, videoId, total, row.name, mime, "full", { sent, _ ->
-                store.setUpload(row.id, "uploading", "Sent ${formatVideoBytes(sent)} of ${formatVideoBytes(total)}", sent)
+            store.setUpload(next.id, "uploading", "Sending ${formatVideoBytes(total)}", 0)
+            VideoBackupLogger.log(applicationContext, "UPLOAD", "Started ${next.name} from private storage bytes=$total")
+            VideoBackupApi.uploadStream(token, next.id, total, next.name, mime, "full", { sent, _ ->
+                store.setUpload(next.id, "uploading", "Sent ${formatVideoBytes(sent)} of ${formatVideoBytes(total)}", sent)
             }) {
-                descriptor.createInputStream()
+                file.inputStream()
             }
-            VideoBackupApi.ack(token, commandId)
-            store.setUpload(row.id, "done", "Uploaded ${formatVideoBytes(total)}", total)
-            VideoBackupLogger.log(applicationContext, "UPLOAD", "Finished ${row.name}")
+            if (next.commandId.isNotBlank()) VideoBackupApi.ack(token, next.commandId)
+            file.delete()
+            store.finishOriginal(next.id, "Uploaded ${formatVideoBytes(total)}")
+            VideoBackupLogger.log(applicationContext, "UPLOAD", "Finished ${next.name} and deleted the private copy")
+            if (store.waitingOriginals().isNotEmpty()) VideoBackupScheduler.enqueue(applicationContext)
         } catch (error: Exception) {
-            store.setUpload(row.id, "failed", error.message ?: "Upload failed", 0)
-            VideoBackupLogger.log(applicationContext, "ERROR", "Full video upload failed for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
+            store.setUpload(next.id, "failed", error.message ?: "Upload failed", next.uploadBytes)
+            VideoBackupLogger.log(applicationContext, "ERROR", "Full video upload failed for ${next.name}: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("VideoBackup", "Full video upload failed", error)
-        } finally {
-            try { descriptor.close() } catch (_: Exception) {}
         }
     }
 }

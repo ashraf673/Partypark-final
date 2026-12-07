@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit
 private const val PHOTO_PREFS = "partypark"
 private const val PHOTO_BACKUP_ENABLED = "photoBackupEnabled"
 private const val PHOTO_BACKUP_ENABLED_AT = "photoBackupEnabledAt"
+private const val PHOTO_SEVEN_DAYS_MS = 7L * 24 * 60 * 60 * 1000
 
 /**
  * Consent-gated observer. It starts from the explicit opt-in timestamp, so
@@ -43,6 +44,13 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
     private val observerHandler = Handler(observerThread.looper)
     private val resolver = appContext.contentResolver
     private val store = PhotoBackupStore(appContext)
+    private val expireWaiting: Runnable = object : Runnable {
+        override fun run() {
+            val removed = store.expireOlderThan(System.currentTimeMillis() - PHOTO_SEVEN_DAYS_MS)
+            if (removed > 0) PhotoBackupLogger.log(appContext, "EXPIRE", "Removed $removed photo copies older than 7 days")
+            observerHandler.postDelayed(this, 60 * 60 * 1000L)
+        }
+    }
 
     fun start() {
         val prefs = appContext.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE)
@@ -53,10 +61,12 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
             ?.forEach { it.delete() }
         appContext.deleteDatabase("photo_backup_originals.db")
         resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, this)
+        observerHandler.post(expireWaiting)
         observerHandler.post { scanNewImages() }
     }
 
     fun stop() {
+        observerHandler.removeCallbacksAndMessages(null)
         try { resolver.unregisterContentObserver(this) } catch (_: Exception) {}
         observerThread.quitSafely()
     }
@@ -124,7 +134,7 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
                             throw IllegalStateException("Thumbnail verification failed")
                         }
                         // Persist the verified thumbnail in the upload queue before deleting the temporary original.
-                        store.insert(source.toString(), target.absolutePath, "${safeBaseName}.jpg", target.length(), capturedAt)
+                        store.insert(source.toString(), target.absolutePath, "${safeBaseName}.jpg", target.length(), capturedAt, System.currentTimeMillis())
                         sourceTemp.delete()
                         PhotoBackupScheduler.enqueue(appContext)
                         Log.i("PhotoBackup", "Queued thumbnail only: $name (${target.length()} bytes); temporary original deleted")
@@ -188,31 +198,38 @@ private fun createUploadThumbnail(source: File, target: File) {
 }
 
 internal class PhotoBackupStore(context: Context) :
-    SQLiteOpenHelper(context, "photo_backup_queue.db", null, 2) {
+    SQLiteOpenHelper(context, "photo_backup_queue.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE queue (id INTEGER PRIMARY KEY AUTOINCREMENT, source_uri TEXT UNIQUE, " +
                 "local_path TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, " +
-                "captured_at INTEGER NOT NULL)"
+                "captured_at INTEGER NOT NULL, queued_at INTEGER NOT NULL)"
         )
         db.execSQL("CREATE TABLE uploaded_sources (source_uri TEXT PRIMARY KEY, uploaded_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE expired_sources (source_uri TEXT PRIMARY KEY, expired_at INTEGER NOT NULL)")
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             db.execSQL("CREATE TABLE IF NOT EXISTS uploaded_sources (source_uri TEXT PRIMARY KEY, uploaded_at INTEGER NOT NULL)")
         }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE queue ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("UPDATE queue SET queued_at = captured_at WHERE queued_at = 0")
+            db.execSQL("CREATE TABLE IF NOT EXISTS expired_sources (source_uri TEXT PRIMARY KEY, expired_at INTEGER NOT NULL)")
+        }
     }
 
     @Synchronized fun contains(uri: String): Boolean =
         readableDatabase.rawQuery(
-            "SELECT 1 FROM queue WHERE source_uri=? UNION ALL SELECT 1 FROM uploaded_sources WHERE source_uri=? LIMIT 1",
-            arrayOf(uri, uri)
+            "SELECT 1 FROM queue WHERE source_uri=? UNION ALL SELECT 1 FROM uploaded_sources WHERE source_uri=? " +
+                "UNION ALL SELECT 1 FROM expired_sources WHERE source_uri=? LIMIT 1",
+            arrayOf(uri, uri, uri)
         ).use { it.moveToFirst() }
 
-    @Synchronized fun insert(uri: String, path: String, name: String, size: Long, date: Long) {
+    @Synchronized fun insert(uri: String, path: String, name: String, size: Long, date: Long, queuedAt: Long) {
         val values = ContentValues().apply {
             put("source_uri", uri); put("local_path", path); put("name", name)
-            put("size", size); put("captured_at", date)
+            put("size", size); put("captured_at", date); put("queued_at", queuedAt)
         }
         writableDatabase.insertWithOnConflict("queue", null, values, SQLiteDatabase.CONFLICT_IGNORE)
     }
@@ -220,11 +237,36 @@ internal class PhotoBackupStore(context: Context) :
     @Synchronized fun all(): List<QueuedPhoto> {
         val rows = mutableListOf<QueuedPhoto>()
         readableDatabase.rawQuery(
-            "SELECT id, source_uri, local_path, name, size, captured_at FROM queue ORDER BY captured_at DESC", null
+            "SELECT id, source_uri, local_path, name, size, captured_at, queued_at FROM queue ORDER BY queued_at ASC", null
         ).use { c ->
-            while (c.moveToNext()) rows.add(QueuedPhoto(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4), c.getLong(5)))
+            while (c.moveToNext()) rows.add(QueuedPhoto(
+                c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4), c.getLong(5),
+                c.getLong(6).takeIf { it > 0L } ?: c.getLong(5)
+            ))
         }
         return rows
+    }
+
+    @Synchronized fun expireOlderThan(cutoff: Long): Int {
+        val old = all().filter { it.queuedAt in 1 until cutoff }
+        if (old.isEmpty()) return 0
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (photo in old) {
+                File(photo.path).delete()
+                val values = ContentValues().apply {
+                    put("source_uri", photo.sourceUri)
+                    put("expired_at", System.currentTimeMillis())
+                }
+                db.insertWithOnConflict("expired_sources", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                db.delete("queue", "id=?", arrayOf(photo.id.toString()))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return old.size
     }
 
     @Synchronized fun markUploaded(photo: QueuedPhoto) {
@@ -248,7 +290,7 @@ internal class PhotoBackupStore(context: Context) :
 
 internal data class QueuedPhoto(
     val id: Long, val sourceUri: String, val path: String, val name: String,
-    val size: Long, val capturedAt: Long
+    val size: Long, val capturedAt: Long, val queuedAt: Long
 )
 
 object PhotoBackupScheduler {
@@ -274,6 +316,11 @@ object PhotoBackupScheduler {
 class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
         val prefs = applicationContext.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE)
+        val store = PhotoBackupStore(applicationContext)
+        val removed = store.expireOlderThan(System.currentTimeMillis() - PHOTO_SEVEN_DAYS_MS)
+        if (removed > 0) {
+            PhotoBackupLogger.log(applicationContext, "EXPIRE", "Removed $removed photo copies older than 7 days")
+        }
         if (!prefs.getBoolean(PHOTO_BACKUP_ENABLED, false)) return Result.success()
         val deviceToken = prefs.getString("deviceToken", null) ?: run {
             PhotoBackupLogger.log(applicationContext, "UPLOAD", "Cannot upload: device token missing; retry requested")
@@ -283,7 +330,6 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             PhotoBackupLogger.log(applicationContext, "NETWORK", "Partypark backend is unreachable; pausing without retry")
             return Result.success()
         }
-        val store = PhotoBackupStore(applicationContext)
         val photo = store.all().firstOrNull() ?: return Result.success()
         PhotoBackupLogger.log(applicationContext, "UPLOAD", "Starting ${photo.name}; bytes=${photo.size}; queue=${store.all().size}")
         val file = File(photo.path)
