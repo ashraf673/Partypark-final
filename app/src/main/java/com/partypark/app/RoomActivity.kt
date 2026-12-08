@@ -120,6 +120,13 @@ class RoomActivity : AppCompatActivity() {
     private var wipeRoom = false
     private var emergencyMode = false
     private lateinit var bgToggle: TextView
+    private lateinit var songToggle: TextView
+    private var songPreloadUrl: String? = null
+    private var songPreloadReady = false
+    private var songPreloading = false
+    private var songPreloadToken = 0
+    private var extractorBusyForPlayback = false
+    private var preloadPlayer: ExoPlayer? = null
     private lateinit var queueText: TextView
     private lateinit var ytPlayCover: View
     private var youtubeMode = false
@@ -263,7 +270,9 @@ class RoomActivity : AppCompatActivity() {
         findViewById<ImageView>(R.id.prev_btn).setOnClickListener { playPrevious() }
         findViewById<ImageView>(R.id.next_btn).setOnClickListener { playNextFromQueue(fromUser = true) }
         bgToggle = findViewById(R.id.bg_toggle)
+        songToggle = findViewById(R.id.song_toggle)
         refreshBgButton()
+        refreshSongButton()
         bgToggle.setOnClickListener {
             val on = !bgEnabled()
             prefs.edit().putBoolean("bg_play_enabled", on).apply()
@@ -272,6 +281,16 @@ class RoomActivity : AppCompatActivity() {
                 backgroundPlay = false
                 PlaybackService.stop(this)
             }
+        }
+        songToggle.setOnClickListener {
+            val on = !songModeEnabled()
+            prefs.edit().putBoolean("song_mode_enabled", on).apply()
+            if (on && !bgEnabled()) {
+                prefs.edit().putBoolean("bg_play_enabled", true).apply()
+                refreshBgButton()
+            }
+            refreshSongButton()
+            if (!on) cancelSongPreload(stopExtractor = !extractorBusyForPlayback)
         }
         PlaybackService.onAction = { action ->
             runOnUiThread {
@@ -421,6 +440,55 @@ class RoomActivity : AppCompatActivity() {
         playerWebView.addJavascriptInterface(YtBridge(), "Android")
     }
 
+    private val exoListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (inBackground) syncBackgroundService(isPlaying)
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_BUFFERING) {
+                setLocalBuffering(true)
+            } else if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+                if (playbackState == Player.STATE_READY && exoPlayer?.isPlaying == true) sawPlayback = true
+                setLocalBuffering(false)
+            }
+            if (playbackState == Player.STATE_READY) {
+                driveFallbackId = null
+                driveRetried = false
+                pendingYoutubeId = null
+                acceptLocalEvents = true
+                playerPlaceholder.visibility = View.GONE
+            }
+            if (playbackState == Player.STATE_ENDED) onTrackEnded()
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val yt = pendingYoutubeId
+            if (yt != null) {
+                pendingYoutubeId = null
+                playYoutubeEmbed(yt, (exoPlayer?.currentPosition ?: 0L) / 1000.0, true)
+                return
+            }
+            val id = driveFallbackId ?: return
+            if (!driveRetried) {
+                driveRetried = true
+                val key = driveResourceKey?.let { "&resourcekey=$it" } ?: ""
+                playWithExoPlayer(
+                    "https://drive.google.com/uc?export=download&id=$id&confirm=t$key",
+                    (exoPlayer?.currentPosition ?: 0L) / 1000.0,
+                    true
+                )
+                return
+            }
+            driveFallbackId = null
+            Toast.makeText(
+                this@RoomActivity,
+                "This Drive file can't use Partypark controls. Share it as Anyone with the link.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     private fun setupExoPlayer() {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(
@@ -441,60 +509,7 @@ class RoomActivity : AppCompatActivity() {
             false
         )
         exoPlayer?.setWakeMode(C.WAKE_MODE_NETWORK)
-        exoPlayer?.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (inBackground) syncBackgroundService(isPlaying)
-            }
-
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_BUFFERING) {
-                    setLocalBuffering(true)
-                } else if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
-                    if (playbackState == Player.STATE_READY && exoPlayer?.isPlaying == true) sawPlayback = true
-                    setLocalBuffering(false)
-                }
-                if (playbackState == Player.STATE_READY) {
-                    driveFallbackId = null
-                    driveRetried = false
-                    pendingYoutubeId = null
-                    acceptLocalEvents = true
-                    playerPlaceholder.visibility = View.GONE
-                }
-                if (playbackState == Player.STATE_ENDED) {
-                    if (inBackground) {
-                        backgroundPlay = false
-                        PlaybackService.stop(this@RoomActivity)
-                    }
-                    playNextFromQueue()
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                val yt = pendingYoutubeId
-                if (yt != null) {
-                    pendingYoutubeId = null
-                    playYoutubeEmbed(yt, (exoPlayer?.currentPosition ?: 0L) / 1000.0, true)
-                    return
-                }
-                val id = driveFallbackId ?: return
-                if (!driveRetried) {
-                    driveRetried = true
-                    val key = driveResourceKey?.let { "&resourcekey=$it" } ?: ""
-                    playWithExoPlayer(
-                        "https://drive.google.com/uc?export=download&id=$id&confirm=t$key",
-                        (exoPlayer?.currentPosition ?: 0L) / 1000.0,
-                        true
-                    )
-                    return
-                }
-                driveFallbackId = null
-                Toast.makeText(
-                    this@RoomActivity,
-                    "This Drive file can't use Partypark controls. Share it as Anyone with the link.",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        })
+        exoPlayer?.addListener(exoListener)
         playerView = PlayerView(this).apply {
             player = exoPlayer
             useController = false
@@ -530,6 +545,20 @@ class RoomActivity : AppCompatActivity() {
         val on = bgEnabled()
         bgToggle.text = if (on) "BG On" else "BG Off"
         bgToggle.setTextColor(if (on) 0xFF4ADE80.toInt() else 0xFF94A3B8.toInt())
+    }
+
+    private fun songModeEnabled(): Boolean = prefs.getBoolean("song_mode_enabled", false)
+
+    private fun refreshSongButton() {
+        if (!::songToggle.isInitialized) return
+        val on = songModeEnabled()
+        songToggle.text = if (on) "Song On" else "Song"
+        songToggle.setTextColor(if (on) 0xFF4ADE80.toInt() else 0xFF94A3B8.toInt())
+    }
+
+    private fun playbackQuality(): String {
+        if (songModeEnabled()) return "144"
+        return prefs.getString("playback_quality", "auto") ?: "auto"
     }
 
     private fun displayTitle(): String {
@@ -1343,6 +1372,176 @@ class RoomActivity : AppCompatActivity() {
         if (loadedUrl.isNullOrBlank()) playNextFromQueue()
     }
 
+    private fun currentFullyBuffered(): Boolean {
+        val player = exoPlayer ?: return false
+        if (!usingExo || localBuffering) return false
+        if (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_IDLE) return false
+        val duration = player.duration
+        if (duration <= 0L || duration == C.TIME_UNSET) return false
+        return player.bufferedPosition >= duration - 1000L
+    }
+
+    private fun considerSongPreload() {
+        if (!songModeEnabled() || !usingExo || extractorBusyForPlayback) {
+            if (songPreloading || preloadPlayer != null) cancelSongPreload(stopExtractor = !extractorBusyForPlayback)
+            return
+        }
+        val next = videoQueue.firstOrNull()
+        if (next == null) {
+            if (songPreloading || preloadPlayer != null) cancelSongPreload(stopExtractor = false)
+            return
+        }
+        if (!currentFullyBuffered()) {
+            if (songPreloading || preloadPlayer != null) cancelSongPreload(stopExtractor = true)
+            return
+        }
+        if (songPreloadUrl == next && (songPreloadReady || songPreloading || preloadPlayer != null)) return
+        beginSongPreload(next)
+    }
+
+    private fun beginSongPreload(next: String) {
+        val token = ++songPreloadToken
+        songPreloading = true
+        songPreloadReady = false
+        songPreloadUrl = next
+        preloadPlayer?.release()
+        preloadPlayer = null
+        val youtube = youtubeId(next)
+        if (youtube != null) {
+            streamExtractor.extractYoutube(youtube, "144") { video, audio ->
+                if (token != songPreloadToken) return@extractYoutube
+                songPreloading = false
+                if (video == null || !songModeEnabled() || videoQueue.firstOrNull() != next || !currentFullyBuffered()) {
+                    songPreloadUrl = null
+                    return@extractYoutube
+                }
+                preparePreloadPlayer(next, video, audio, "https://www.youtube.com/", token)
+            }
+            return
+        }
+        songPreloading = false
+        if (isDirectVideo(next)) preparePreloadPlayer(next, next, null, null, token)
+        else songPreloadUrl = null
+    }
+
+    private fun preparePreloadPlayer(pageUrl: String, videoUrl: String, audioUrl: String?, referer: String?, token: Int) {
+        if (token != songPreloadToken || !currentFullyBuffered()) return
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent(StreamExtractor.UA)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(20000)
+            .setReadTimeoutMs(20000)
+        if (referer != null) {
+            http.setDefaultRequestProperties(mapOf("Referer" to referer, "Origin" to referer.trimEnd('/')))
+        }
+        val factory = ProgressiveMediaSource.Factory(http)
+        val video = factory.createMediaSource(MediaItem.fromUri(videoUrl))
+        val source = if (audioUrl == null) video else MergingMediaSource(video, factory.createMediaSource(MediaItem.fromUri(audioUrl)))
+        val player = ExoPlayer.Builder(this).build()
+        player.setAudioAttributes(
+            AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
+            false
+        )
+        player.volume = 0f
+        player.setWakeMode(C.WAKE_MODE_NETWORK)
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (token != songPreloadToken || preloadPlayer !== player) return
+                if (playbackState == Player.STATE_READY) songPreloadReady = true
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (token != songPreloadToken || preloadPlayer !== player) return
+                cancelSongPreload(stopExtractor = false)
+            }
+        })
+        preloadPlayer = player
+        songPreloadUrl = pageUrl
+        player.setMediaSource(source)
+        player.prepare()
+        player.playWhenReady = false
+    }
+
+    private fun cancelSongPreload(stopExtractor: Boolean) {
+        songPreloadToken++
+        songPreloading = false
+        songPreloadReady = false
+        songPreloadUrl = null
+        preloadPlayer?.release()
+        preloadPlayer = null
+        if (stopExtractor && ::streamExtractor.isInitialized && !extractorBusyForPlayback) streamExtractor.cancel()
+    }
+
+    private fun onTrackEnded() {
+        val next = videoQueue.firstOrNull()
+        val ready = preloadPlayer
+        if (songModeEnabled() && songPreloadReady && ready != null && songPreloadUrl == next && next != null) {
+            startPreparedSong(next, ready)
+            return
+        }
+        if (inBackground) {
+            backgroundPlay = false
+            PlaybackService.stop(this)
+        }
+        playNextFromQueue()
+    }
+
+    private fun startPreparedSong(next: String, ready: ExoPlayer) {
+        val current = loadedUrl
+        if (!current.isNullOrBlank()) playHistory.add(current)
+        if (videoQueue.isNotEmpty() && videoQueue.first() == next) videoQueue.removeAt(0)
+        updateQueueText()
+        syncQueue()
+        syncHistory()
+        val old = exoPlayer
+        old?.removeListener(exoListener)
+        ready.volume = 1f
+        ready.addListener(exoListener)
+        exoPlayer = ready
+        playerView?.player = ready
+        ready.playWhenReady = true
+        usingExo = true
+        youtubeMode = false
+        pendingYoutubeId = null
+        preloadPlayer = null
+        songPreloadReady = false
+        songPreloadUrl = null
+        songPreloading = false
+        old?.release()
+        loadedUrl = next
+        rememberTitle(next)
+        showPlayerBox(true)
+        playerPlaceholder.visibility = View.GONE
+        acceptLocalEvents = false
+        lastBy = myDeviceId()
+        val ts = System.currentTimeMillis()
+        lastAppliedTs = ts
+        if (emergencyMode) {
+            EmergencyRoom.savePlayback(this, next, 0.0)
+            acceptLocalEvents = true
+        } else {
+            val code = currentRoomCode
+            if (code != null) {
+                db.child("rooms").child(code).child("player").setValue(mapOf(
+                    "url" to next,
+                    "position" to 0.0,
+                    "playing" to true,
+                    "actionTs" to ts,
+                    "by" to myDeviceId(),
+                    "notice" to "",
+                    "skip" to ""
+                ))
+            }
+            playerContainer.postDelayed({ acceptLocalEvents = true }, 12000)
+        }
+        if (inBackground && bgEnabled()) {
+            backgroundPlay = true
+            ready.setForegroundMode(true)
+            PlaybackService.start(this, displayTitle(), true)
+        }
+        refreshNotification()
+    }
+
     private fun addToQueue(url: String) {
         videoQueue.add(url)
         updateQueueText()
@@ -1587,10 +1786,14 @@ class RoomActivity : AppCompatActivity() {
         pendingYoutubeId = id
         youtubeMode = false
         usingExo = true
+        cancelSongPreload(stopExtractor = false)
+        songPreloadToken++
+        extractorBusyForPlayback = true
         playerPlaceholder.visibility = View.VISIBLE
         playerPlaceholder.text = "Loading video…"
         playerWebView.visibility = View.GONE
-        streamExtractor.extractYoutube(id, prefs.getString("playback_quality", "auto") ?: "auto") { video, audio ->
+        streamExtractor.extractYoutube(id, playbackQuality()) { video, audio ->
+            extractorBusyForPlayback = false
             if (loadedUrl == null || youtubeId(loadedUrl!!) != id) return@extractYoutube
             if (video == null) {
                 playYoutubeEmbed(id, startSec, playing)
@@ -1607,7 +1810,7 @@ class RoomActivity : AppCompatActivity() {
         playerPlaceholder.visibility = View.GONE
         val start = startSec.toInt().coerceAtLeast(0)
         val autoplay = if (playing) 1 else 0
-        val quality = when (prefs.getString("playback_quality", "auto")) {
+        val quality = when (playbackQuality()) {
             "144" -> "tiny"
             "high" -> "hd1080"
             else -> "default"
@@ -1824,6 +2027,7 @@ class RoomActivity : AppCompatActivity() {
     private val progressTick = object : Runnable {
         override fun run() {
             if (!userSeeking && loadedUrl != null) refreshProgress()
+            considerSongPreload()
             playerContainer.postDelayed(this, 500)
         }
     }
@@ -2203,6 +2407,8 @@ class RoomActivity : AppCompatActivity() {
         stopListening()
         exoPlayer?.release()
         exoPlayer = null
+        preloadPlayer?.release()
+        preloadPlayer = null
         super.onDestroy()
     }
 
@@ -2226,7 +2432,7 @@ class RoomActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onEnded() {
-            runOnUiThread { playNextFromQueue() }
+            runOnUiThread { onTrackEnded() }
         }
     }
 
