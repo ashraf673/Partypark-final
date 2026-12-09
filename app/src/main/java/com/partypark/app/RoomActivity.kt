@@ -318,6 +318,12 @@ class RoomActivity : AppCompatActivity() {
         refreshRooms()
         playerContainer.postDelayed(heartbeat, 4000)
         playerContainer.post(progressTick)
+        RoomSession.onToggle = { onPlayPauseClicked() }
+        RoomSession.onNext = { playNextFromQueue(fromUser = true) }
+        RoomSession.onPrevious = { playPrevious() }
+        RoomSession.onLeave = { leaveRoom() }
+        RoomSession.onAppBackground = { onMinimizedAppHidden() }
+        RoomSession.onAppForeground = { onMinimizedAppShown() }
 
         val openCode = intent.getStringExtra("room_code")
         wipeRoom = intent.getBooleanExtra("wipe_room", false)
@@ -336,6 +342,11 @@ class RoomActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (roomMinimized) {
+            keepPlaybackAlive()
+            super.onPause()
+            return
+        }
         val wasPlaying = mediaIsPlaying()
         if (bgEnabled() && wasPlaying) {
             backgroundPlay = true
@@ -367,9 +378,16 @@ class RoomActivity : AppCompatActivity() {
         super.onStop()
         inBackground = true
         if (backgroundPlay) refreshNotification()
+        AppForeground.stop()
     }
 
     override fun onStart() {
+        AppForeground.start()
+        roomMinimized = false
+        if (RoomSession.active) {
+            RoomSession.minimized = false
+            RoomSession.publish()
+        }
         inBackground = false
         if (::playerWebView.isInitialized) playerWebView.keepPlayingInBackground = false
         exoPlayer?.setForegroundMode(false)
@@ -399,6 +417,7 @@ class RoomActivity : AppCompatActivity() {
         applyOrientation()
     }
 
+    private var roomMinimized = false
     private var lastBackAt = 0L
     private var holdChrome = false
 
@@ -416,7 +435,7 @@ class RoomActivity : AppCompatActivity() {
             return
         }
         if (roomLayout.visibility == View.VISIBLE) {
-            leaveRoom()
+            minimizeRoom()
             return
         }
         @Suppress("DEPRECATION")
@@ -654,6 +673,7 @@ class RoomActivity : AppCompatActivity() {
         currentRoomCode = code
         roomNameText.text = name
         roomCodeText.text = code
+        publishMini(0L, 0L, false)
         lobbyLayout.visibility = View.GONE
         roomLayout.visibility = View.VISIBLE
         messages.clear()
@@ -684,6 +704,7 @@ class RoomActivity : AppCompatActivity() {
         currentRoomCode = EmergencyRoom.code(this)
         roomNameText.text = EmergencyRoom.name(this)
         roomCodeText.text = currentRoomCode
+        publishMini(0L, 0L, false)
         lobbyLayout.visibility = View.GONE
         roomLayout.visibility = View.VISIBLE
         messages.clear()
@@ -813,7 +834,12 @@ class RoomActivity : AppCompatActivity() {
                     if (child.getValue(Boolean::class.java) == true) child.key?.let { adminIds.add(it) }
                 }
                 val roomName = snapshot.child("name").getValue(String::class.java)
-                if (!roomName.isNullOrBlank()) roomNameText.text = roomName
+                if (!roomName.isNullOrBlank()) {
+                    roomNameText.text = roomName
+                    val position = if (usingExo) exoPlayer?.currentPosition ?: 0L else RoomSession.positionMs
+                    val duration = if (usingExo) exoPlayer?.duration?.takeIf { it > 0L } ?: RoomSession.durationMs else RoomSession.durationMs
+                    publishMini(position, duration, mediaIsPlaying())
+                }
             }
             override fun onCancelled(error: DatabaseError) {}
         }
@@ -1125,7 +1151,7 @@ class RoomActivity : AppCompatActivity() {
                     clearChat()
                 }
                 "Share" -> shareRoom()
-                "Leave" -> leaveRoom()
+                "Leave" -> confirmLeaveRoom()
             }
             true
         }
@@ -1258,6 +1284,10 @@ class RoomActivity : AppCompatActivity() {
             titles[url] = found
             runOnUiThread {
                 if (!isDestroyed && ::videoTitle.isInitialized && controlsVisible) videoTitle.text = found
+                if (!isDestroyed && RoomSession.active) {
+                    RoomSession.title = found
+                    RoomSession.publish()
+                }
             }
         }.start()
     }
@@ -2062,6 +2092,7 @@ class RoomActivity : AppCompatActivity() {
         positionText.text = formatTime(positionMs.coerceAtLeast(0L))
         playPauseBtn.text = if (playing) "Pause" else "Play"
         if (emergencyMode) EmergencyRoom.savePlayback(this, loadedUrl, positionMs / 1000.0)
+        publishMini(positionMs, durationMs, playing)
     }
 
     private fun formatTime(ms: Long): String {
@@ -2155,7 +2186,98 @@ class RoomActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(intent, "Share room"))
     }
 
+    private fun confirmLeaveRoom() {
+        AlertDialog.Builder(this)
+            .setMessage("Do you want to leave the room?")
+            .setPositiveButton("Leave") { _, _ -> leaveRoom() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun minimizeRoom() {
+        if (currentRoomCode == null && !emergencyMode) {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+            return
+        }
+        roomMinimized = true
+        val position = if (usingExo) exoPlayer?.currentPosition ?: 0L else 0L
+        val duration = if (usingExo) exoPlayer?.duration?.takeIf { it > 0L } ?: 0L else 0L
+        publishMini(position, duration, mediaIsPlaying())
+        startActivity(
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        )
+    }
+
+    private fun keepPlaybackAlive() {
+        if (!mediaIsPlaying()) return
+        playerWebView.keepPlayingInBackground = true
+        playerWebView.onResume()
+        if (usingExo) {
+            exoPlayer?.setForegroundMode(true)
+            exoPlayer?.playWhenReady = true
+        }
+    }
+
+    private fun onMinimizedAppHidden() {
+        if (!roomMinimized) return
+        val wasPlaying = mediaIsPlaying()
+        if (bgEnabled() && wasPlaying) {
+            backgroundPlay = true
+            keepPlaybackAlive()
+            PlaybackService.start(this, displayTitle(), true)
+        } else if (wasPlaying && !userPaused) {
+            backgroundPlay = false
+            pausedForReturn = true
+            suppressSync = true
+            if (usingExo) exoPlayer?.playWhenReady = false
+            else playerWebView.evaluateJavascript(
+                "if(window.player&&player.pauseVideo){window.suppressUntil=Date.now()+4000;player.pauseVideo();}",
+                null
+            )
+            if (::playerContainer.isInitialized) playerContainer.postDelayed({ suppressSync = false }, 1500)
+            PlaybackService.stop(this)
+        }
+    }
+
+    private fun onMinimizedAppShown() {
+        if (!roomMinimized) return
+        if (pausedForReturn && !userPaused) {
+            pausedForReturn = false
+            suppressSync = true
+            if (usingExo) exoPlayer?.playWhenReady = true
+            else playerWebView.evaluateJavascript(
+                "if(window.player&&player.playVideo){window.suppressUntil=Date.now()+2500;player.playVideo();}",
+                null
+            )
+            if (::playerContainer.isInitialized) {
+                playerContainer.postDelayed({
+                    suppressSync = false
+                    catchUpToRoom()
+                }, 600)
+            }
+        }
+        backgroundPlay = false
+        PlaybackService.stop(this)
+    }
+
+    private fun publishMini(positionMs: Long, durationMs: Long, playing: Boolean) {
+        if (currentRoomCode == null && !emergencyMode) return
+        RoomSession.active = true
+        RoomSession.minimized = roomMinimized
+        RoomSession.roomName = if (::roomNameText.isInitialized) roomNameText.text.toString().ifBlank { "Room" } else "Room"
+        val name = if (loadedUrl == null) "Nothing playing" else displayTitle()
+        RoomSession.title = if (name == "Partypark") "Nothing playing" else name
+        RoomSession.positionMs = positionMs.coerceAtLeast(0L)
+        RoomSession.durationMs = durationMs.coerceAtLeast(0L)
+        RoomSession.playing = playing
+        RoomSession.publish()
+    }
+
     private fun leaveRoom() {
+        roomMinimized = false
+        RoomSession.clear()
         val code = currentRoomCode
         if (code != null && !emergencyMode) markOffline(code)
         holdChrome = false
@@ -2409,6 +2531,7 @@ class RoomActivity : AppCompatActivity() {
         exoPlayer = null
         preloadPlayer?.release()
         preloadPlayer = null
+        if (RoomSession.onLeave != null) RoomSession.clear()
         super.onDestroy()
     }
 

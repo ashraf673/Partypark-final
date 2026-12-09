@@ -180,7 +180,54 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.nav_settings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
+        bindMiniRoom()
         refreshRooms()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AppForeground.start()
+    }
+
+    override fun onStop() {
+        AppForeground.stop()
+        super.onStop()
+    }
+
+    private fun bindMiniRoom() {
+        findViewById<View>(R.id.mini_room_open).setOnClickListener { reopenRoom() }
+        findViewById<View>(R.id.mini_prev).setOnClickListener { RoomSession.onPrevious?.invoke() }
+        findViewById<View>(R.id.mini_play).setOnClickListener { RoomSession.onToggle?.invoke() }
+        findViewById<View>(R.id.mini_next).setOnClickListener { RoomSession.onNext?.invoke() }
+        findViewById<View>(R.id.mini_close).setOnClickListener { confirmLeaveMinimizedRoom() }
+        RoomSession.onChange = { if (!isDestroyed) showMiniRoom() }
+        showMiniRoom()
+    }
+
+    private fun showMiniRoom() {
+        val bar = findViewById<View?>(R.id.mini_room) ?: return
+        val show = RoomSession.active && RoomSession.minimized
+        bar.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        findViewById<TextView>(R.id.mini_room_name).text = RoomSession.roomName.ifBlank { "Room" }
+        findViewById<TextView>(R.id.mini_video_name).text =
+            if (RoomSession.title.isBlank() || RoomSession.title == "Partypark") "Nothing playing" else RoomSession.title
+        findViewById<TextView>(R.id.mini_video_time).text = RoomSession.clockText()
+        findViewById<TextView>(R.id.mini_play).text = if (RoomSession.playing) "Pause" else "Play"
+    }
+
+    private fun reopenRoom() {
+        if (!RoomSession.active) return
+        startActivity(Intent(this, RoomActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+    }
+
+    private fun confirmLeaveMinimizedRoom() {
+        if (!RoomSession.active) return
+        AlertDialog.Builder(this)
+            .setMessage("Do you want to leave the room?")
+            .setPositiveButton("Leave") { _, _ -> RoomSession.onLeave?.invoke() }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun onResume() {
@@ -193,6 +240,7 @@ class MainActivity : AppCompatActivity() {
             }
         } else if (::roomAdapter.isInitialized) {
             refreshRooms()
+            showMiniRoom()
         }
     }
 
