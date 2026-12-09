@@ -25,10 +25,11 @@ object Profile {
         if (raw.isBlank()) return
         val name = name(context)
         val avatar = avatar(context)
+        val photo = ProfilePhoto.tinyBase64(context) ?: ""
         val db = Firebase.database.reference
         for (code in raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }) {
             db.child("rooms").child(code).child("members").child(id).updateChildren(
-                mapOf("name" to name, "avatar" to avatar)
+                mapOf("name" to name, "avatar" to avatar, "photo" to photo)
             )
         }
     }

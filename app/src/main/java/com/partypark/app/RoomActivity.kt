@@ -1,13 +1,18 @@
 package com.partypark.app
 
 import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -27,8 +32,11 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.PopupMenu
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -157,6 +165,12 @@ class RoomActivity : AppCompatActivity() {
     private var everyoneAdmin = false
     private val adminIds = mutableSetOf<String>()
     private val onlineMembers = mutableListOf<OnlineMember>()
+    private val memberPhotos = HashMap<String, String>()
+    private var messagesLiveAfter = 0L
+    private val messageNotices = ArrayDeque<String>()
+    private val messageNotificationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
     private var roomMetaListener: ValueEventListener? = null
     private var kickedListener: ValueEventListener? = null
     private var clockListener: ValueEventListener? = null
@@ -233,7 +247,14 @@ class RoomActivity : AppCompatActivity() {
         queueText = findViewById(R.id.queue_text)
         ytPlayCover = findViewById(R.id.yt_play_cover)
 
-        chatAdapter = ChatAdapter(messages, { myDeviceId() }, { showMessageMenu(it) }, { showReactors(it) })
+        chatAdapter = ChatAdapter(
+            messages,
+            { myDeviceId() },
+            { showMessageMenu(it) },
+            { showReactors(it) },
+            { memberPhotos[it] },
+            { showProfile(it.senderId, it.name) }
+        )
         chatList.layoutManager = LinearLayoutManager(this)
         chatList.adapter = chatAdapter
 
@@ -339,6 +360,8 @@ class RoomActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (lobbyLayout.visibility == View.VISIBLE) refreshRooms()
+        messageNotices.clear()
+        getSystemService(NotificationManager::class.java).cancel(MESSAGE_NOTIFICATION_ID)
     }
 
     override fun onPause() {
@@ -691,6 +714,8 @@ class RoomActivity : AppCompatActivity() {
         playerContainer.removeCallbacks(armOverlay)
         playerContainer.postDelayed(armOverlay, 1200)
         listenToRoom(code)
+        publishMyPhoto()
+        askMessageNotifications()
         applyOrientation()
         if (wipeRoom) {
             wipeRoom = false
@@ -712,6 +737,7 @@ class RoomActivity : AppCompatActivity() {
         chatAdapter.notifyDataSetChanged()
         if (messages.isNotEmpty()) chatList.scrollToPosition(messages.lastIndex)
         onlineCount.text = EmergencyRoom.members(this).toString()
+        askMessageNotifications()
         hidePlayerControls()
         val savedUrl = EmergencyRoom.url(this)
         if (savedUrl.isBlank()) {
@@ -744,10 +770,13 @@ class RoomActivity : AppCompatActivity() {
     private fun listenToRoom(code: String) {
         stopListening()
         listeningCode = code
+        messagesLiveAfter = System.currentTimeMillis()
 
         messageListener = object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
-                upsertMessage(messageFrom(snapshot))
+                val msg = messageFrom(snapshot)
+                val added = upsertMessage(msg)
+                if (added) notifyRoomMessage(msg)
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
                 upsertMessage(messageFrom(snapshot))
@@ -809,7 +838,10 @@ class RoomActivity : AppCompatActivity() {
         membersListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 onlineMembers.clear()
+                memberPhotos.clear()
                 for (child in snapshot.children) {
+                    val photo = child.child("photo").getValue(String::class.java)
+                    if (!photo.isNullOrBlank()) memberPhotos[child.key ?: ""] = photo
                     if (child.child("online").getValue(Boolean::class.java) != true) continue
                     onlineMembers.add(
                         OnlineMember(
@@ -820,6 +852,7 @@ class RoomActivity : AppCompatActivity() {
                     )
                 }
                 onlineCount.text = onlineMembers.size.toString()
+                if (::chatAdapter.isInitialized) chatAdapter.notifyDataSetChanged()
             }
             override fun onCancelled(error: DatabaseError) {}
         }
@@ -2618,6 +2651,100 @@ class RoomActivity : AppCompatActivity() {
         if (::replyBar.isInitialized) replyBar.visibility = View.GONE
     }
 
+    private fun askMessageNotifications() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        messageNotificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun publishMyPhoto() {
+        if (emergencyMode) return
+        val code = currentRoomCode ?: return
+        val id = myDeviceId()
+        Thread {
+            val photo = ProfilePhoto.tinyBase64(this) ?: ""
+            runOnUiThread {
+                if (currentRoomCode != code) return@runOnUiThread
+                db.child("rooms").child(code).child("members").child(id).child("photo").setValue(photo)
+            }
+        }.start()
+    }
+
+    private fun notifyRoomMessage(msg: ChatMessage) {
+        if (msg.kind != "chat") return
+        if (msg.senderId == myDeviceId() || (msg.senderId.isEmpty() && msg.name == myName())) return
+        if (msg.ts < messagesLiveAfter - 3000L) return
+        if (AppForeground.visible()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                "room_messages",
+                "Room messages",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            channel.description = "Messages from people in your room"
+            channel.enableVibration(true)
+            manager.createNotificationChannel(channel)
+        }
+        val room = if (::roomNameText.isInitialized) roomNameText.text.toString().ifBlank { "Partypark" } else "Partypark"
+        val line = "${msg.name}: ${msg.text}"
+        messageNotices.add(line)
+        while (messageNotices.size > 6) messageNotices.removeFirst()
+        val code = currentRoomCode
+        val open = Intent(this, RoomActivity::class.java).apply {
+            if (!code.isNullOrBlank()) putExtra("room_code", code)
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val pending = PendingIntent.getActivity(
+            this,
+            MESSAGE_NOTIFICATION_ID,
+            open,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val style = NotificationCompat.InboxStyle().setSummaryText(room)
+        messageNotices.forEach { style.addLine(it) }
+        val face = ProfilePhoto.circle(memberPhotos[msg.senderId], msg.name, dp(64))
+        val notification = NotificationCompat.Builder(this, "room_messages")
+            .setSmallIcon(R.drawable.ic_people)
+            .setLargeIcon(face)
+            .setContentTitle(msg.name.ifBlank { room })
+            .setContentText(msg.text)
+            .setStyle(style)
+            .setSubText(room)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(pending)
+            .build()
+        manager.notify(MESSAGE_NOTIFICATION_ID, notification)
+    }
+
+    private fun showProfile(id: String, name: String) {
+        val wrap = LinearLayout(this)
+        wrap.orientation = LinearLayout.VERTICAL
+        wrap.gravity = android.view.Gravity.CENTER_HORIZONTAL
+        wrap.setPadding(dp(24), dp(20), dp(24), dp(8))
+        val face = ImageView(this)
+        val size = dp(220)
+        face.layoutParams = LinearLayout.LayoutParams(size, size)
+        face.setImageBitmap(ProfilePhoto.circle(memberPhotos[id], name, size))
+        val label = TextView(this)
+        label.text = name.ifBlank { "Guest" }
+        label.setTextColor(android.graphics.Color.WHITE)
+        label.textSize = 20f
+        label.gravity = android.view.Gravity.CENTER
+        label.setPadding(0, dp(14), 0, 0)
+        wrap.addView(face)
+        wrap.addView(label)
+        AlertDialog.Builder(this)
+            .setView(wrap)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
     private fun showMembers() {
         val wrap = LinearLayout(this)
         wrap.orientation = LinearLayout.VERTICAL
@@ -2633,15 +2760,18 @@ class RoomActivity : AppCompatActivity() {
             row.orientation = LinearLayout.HORIZONTAL
             row.gravity = android.view.Gravity.CENTER_VERTICAL
             row.setPadding(0, dp(8), 0, dp(8))
-            val face = TextView(this)
-            face.text = member.avatar.ifBlank { member.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "" }
-            face.textSize = 20f
+            val face = ImageView(this)
+            val faceSize = dp(36)
+            face.layoutParams = LinearLayout.LayoutParams(faceSize, faceSize)
+            face.setImageBitmap(ProfilePhoto.circle(memberPhotos[member.id], member.name, faceSize))
+            face.setOnClickListener { showProfile(member.id, member.name) }
             val label = TextView(this)
             label.text = member.name
             label.setTextColor(android.graphics.Color.WHITE)
             label.textSize = 16f
             label.setPadding(dp(10), 0, dp(8), 0)
             label.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            label.setOnClickListener { showProfile(member.id, member.name) }
             row.addView(face)
             row.addView(label)
             if (canKick(member.id)) {
@@ -2758,7 +2888,7 @@ class RoomActivity : AppCompatActivity() {
         )
     }
 
-    private fun upsertMessage(msg: ChatMessage) {
+    private fun upsertMessage(msg: ChatMessage): Boolean {
         val index = messages.indexOfFirst { it.key == msg.key && msg.key.isNotEmpty() }
         if (index >= 0) {
             messages[index] = msg
@@ -2768,7 +2898,7 @@ class RoomActivity : AppCompatActivity() {
                 overlayMessages[overlayIndex] = msg
                 renderOverlay()
             }
-            return
+            return false
         }
         messages.add(msg)
         chatAdapter.notifyItemInserted(messages.lastIndex)
@@ -2781,6 +2911,7 @@ class RoomActivity : AppCompatActivity() {
             playerContainer.removeCallbacks(hideOverlay)
             playerContainer.postDelayed(hideOverlay, 4000)
         }
+        return true
     }
 
     private fun renderOverlay() {
@@ -2803,12 +2934,23 @@ class RoomActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(8) }
             column.gravity = android.view.Gravity.END
             if (!mine) {
+                val whoRow = LinearLayout(this)
+                whoRow.orientation = LinearLayout.HORIZONTAL
+                whoRow.gravity = android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.END
+                val face = ImageView(this)
+                val faceSize = dp(22)
+                face.layoutParams = LinearLayout.LayoutParams(faceSize, faceSize)
+                face.setImageBitmap(ProfilePhoto.circle(memberPhotos[msg.senderId], msg.name, faceSize))
+                face.setOnClickListener { showProfile(msg.senderId, msg.name) }
                 val who = TextView(this)
-                who.text = "${msg.avatar} ${msg.name}".trim()
+                who.text = msg.name
                 who.setTextColor(0xFFF0AB9D.toInt())
                 who.textSize = 11f
-                who.gravity = android.view.Gravity.END
-                column.addView(who)
+                who.setPadding(dp(6), 0, 0, 0)
+                who.setOnClickListener { showProfile(msg.senderId, msg.name) }
+                whoRow.addView(face)
+                whoRow.addView(who)
+                column.addView(whoRow)
             }
             val bubble = TextView(this)
             bubble.text = msg.text
@@ -2944,6 +3086,7 @@ class RoomActivity : AppCompatActivity() {
 
     companion object {
         private const val APP_ORIGIN = "https://partypark.app"
+        private const val MESSAGE_NOTIFICATION_ID = 88021
         private val QUICK_REACTIONS = listOf("\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDE22")
         private val MORE_REACTIONS = listOf("\uD83D\uDD25", "\uD83D\uDC4F", "\uD83D\uDE2E", "\uD83C\uDF89", "\uD83D\uDE4F", "\uD83D\uDE0E", "\uD83E\uDD23", "\uD83D\uDE0D")
     }
@@ -2970,7 +3113,9 @@ class ChatAdapter(
     private val items: List<ChatMessage>,
     private val myId: () -> String,
     private val onLongPress: (ChatMessage) -> Unit,
-    private val onReaction: (ChatMessage) -> Unit
+    private val onReaction: (ChatMessage) -> Unit,
+    private val photoOf: (String) -> String?,
+    private val onProfile: (ChatMessage) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     override fun getItemViewType(position: Int): Int {
@@ -2994,8 +3139,15 @@ class ChatAdapter(
         val view = holder.itemView
         val textView: TextView? = if (view is TextView) view else view.findViewById(R.id.chat_text)
         textView?.text = msg.text
-        view.findViewById<TextView>(R.id.chat_name)?.text = msg.name
-        view.findViewById<TextView>(R.id.chat_avatar)?.text = msg.avatar
+        view.findViewById<TextView>(R.id.chat_name)?.apply {
+            text = msg.name
+            setOnClickListener { onProfile(msg) }
+        }
+        view.findViewById<ImageView>(R.id.chat_avatar)?.apply {
+            val size = (28 * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+            setImageBitmap(ProfilePhoto.circle(photoOf(msg.senderId), msg.name, size))
+            setOnClickListener { onProfile(msg) }
+        }
         val reply = view.findViewById<TextView>(R.id.chat_reply)
         if (reply != null) {
             if (msg.replyText.isNullOrBlank()) {

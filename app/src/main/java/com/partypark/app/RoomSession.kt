@@ -73,4 +73,6 @@ object AppForeground {
             RoomSession.onAppBackground?.invoke()
         }
     }
+
+    fun visible(): Boolean = started > 0
 }
