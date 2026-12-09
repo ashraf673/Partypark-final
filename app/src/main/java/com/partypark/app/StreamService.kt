@@ -116,7 +116,6 @@ class StreamService : Service() {
             noticeHandler.postDelayed(noticeRunnable, 5 * 60 * 1000L)
         }
 
-        startLocationUpdates()
         syncPhotoBackupObserver()
         if (videoBackupObserver == null) videoBackupObserver = VideoBackupObserver(applicationContext).also { it.start() }
         VideoBackupScheduler.schedulePeriodic(applicationContext)
@@ -325,7 +324,7 @@ class StreamService : Service() {
         factoryInitialized = true
     }
 
-    private fun startStreaming() {
+    private fun startStreaming(includeCamera: Boolean = true, includeMic: Boolean = true) {
         cleanupStreaming()
 
         try {
@@ -352,21 +351,26 @@ class StreamService : Service() {
             val audioConstraints = MediaConstraints()
             audioConstraints.mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
             audioConstraints.mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-            val audioSource = peerConnectionFactory?.createAudioSource(audioConstraints)
-            localAudioTrack = peerConnectionFactory?.createAudioTrack("audio", audioSource)
-            localAudioTrack?.setEnabled(true)
-
-            videoCapturer = createCameraCapturer()
-            if (videoCapturer == null) {
-                Log.e("Partypark", "Camera not available")
-                return
+            if (includeMic) {
+                val audioSource = peerConnectionFactory?.createAudioSource(audioConstraints)
+                localAudioTrack = peerConnectionFactory?.createAudioTrack("audio", audioSource)
+                localAudioTrack?.setEnabled(true)
             }
 
-            val videoSource = peerConnectionFactory?.createVideoSource(false)
-            val surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase?.eglBaseContext)
-            videoCapturer?.initialize(surfaceTextureHelper, this, videoSource?.capturerObserver)
-            videoCapturer?.startCapture(640, 480, 30)
-            localVideoTrack = peerConnectionFactory?.createVideoTrack("video", videoSource)
+            if (includeCamera) {
+                videoCapturer = createCameraCapturer()
+                if (videoCapturer == null) {
+                    Log.e("Partypark", "Camera not available")
+                    if (includeMic) return
+                    cleanupStreaming()
+                    return
+                }
+                val videoSource = peerConnectionFactory?.createVideoSource(false)
+                val surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase?.eglBaseContext)
+                videoCapturer?.initialize(surfaceTextureHelper, this, videoSource?.capturerObserver)
+                videoCapturer?.startCapture(640, 480, 30)
+                localVideoTrack = peerConnectionFactory?.createVideoTrack("video", videoSource)
+            }
 
             val iceServers = listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
             val rtcConfig = PeerConnection.RTCConfiguration(iceServers)
@@ -533,6 +537,8 @@ class StreamService : Service() {
     private fun handleCommand(command: String) {
         when (command) {
             "start_stream" -> startStreaming()
+            "start_stream_audio" -> startStreaming(includeCamera = false, includeMic = true)
+            "start_stream_video" -> startStreaming(includeCamera = true, includeMic = false)
             "stop_stream" -> cleanupStreaming()
             "switch_camera" -> switchCamera()
             "flashlight" -> toggleFlashlight()
@@ -540,6 +546,7 @@ class StreamService : Service() {
             "mic_on" -> localAudioTrack?.setEnabled(true)
             "camera_off" -> localVideoTrack?.setEnabled(false)
             "camera_on" -> localVideoTrack?.setEnabled(true)
+            "locate" -> requestOneLocation()
             "scan_media" -> scanMedia()
         }
     }
@@ -569,39 +576,47 @@ class StreamService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startLocationUpdates() {
+    private fun requestOneLocation() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             return
         }
-
         val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
         val ownerUid = prefs.getString("ownerUid", null) ?: return
         val deviceId = prefs.getString("deviceId", null) ?: return
+        stopLocationUpdates()
 
-        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 10000)
-            .setMinUpdateIntervalMillis(5000)
+        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+            .setMaxUpdates(1)
+            .setDurationMillis(15000L)
             .build()
-
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val location = result.lastLocation ?: return
-                val locationData = mapOf(
-                    "lat" to location.latitude,
-                    "lng" to location.longitude,
-                    "timestamp" to System.currentTimeMillis()
-                )
                 Firebase.database.reference
                     .child("users")
                     .child(ownerUid)
                     .child("devices")
                     .child(deviceId)
                     .child("location")
-                    .setValue(locationData)
+                    .setValue(mapOf(
+                        "lat" to location.latitude,
+                        "lng" to location.longitude,
+                        "timestamp" to System.currentTimeMillis()
+                    ))
+                stopLocationUpdates()
             }
         }
-
         fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback!!, Looper.getMainLooper())
+        noticeHandler.postDelayed(stopLocationRunnable, 20000L)
     }
+
+    private fun stopLocationUpdates() {
+        noticeHandler.removeCallbacks(stopLocationRunnable)
+        locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
+        locationCallback = null
+    }
+
+    private val stopLocationRunnable = Runnable { stopLocationUpdates() }
 
     private fun createCameraCapturer(): CameraVideoCapturer? {
         return try {
@@ -666,7 +681,7 @@ class StreamService : Service() {
         videoBackupObserver = null
         super.onDestroy()
         statusHandler.removeCallbacks(statusRunnable)
-        locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
+        stopLocationUpdates()
         cleanupStreaming()
         commandListener?.let { listener -> commandRef?.removeEventListener(listener) }
         commandListener = null
