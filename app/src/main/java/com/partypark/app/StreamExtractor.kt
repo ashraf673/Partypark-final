@@ -109,11 +109,18 @@ class StreamExtractor(private val host: FrameLayout) {
         view.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val url = request.url.toString()
-                if (isDriveStream(url)) main.post { finish(url) }
+                if (isDriveStream(url)) {
+                    main.post { finish(url) }
+                    return WebResourceResponse("video/mp4", null, ByteArrayInputStream(ByteArray(0)))
+                }
                 return super.shouldInterceptRequest(view, request)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                view?.evaluateJavascript(
+                    "(function(){var nodes=document.querySelectorAll('video,audio');for(var i=0;i<nodes.length;i++){nodes[i].muted=true;nodes[i].volume=0;nodes[i].pause();}})()",
+                    null
+                )
                 main.post(probe)
             }
         }
