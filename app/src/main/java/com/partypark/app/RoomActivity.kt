@@ -37,6 +37,7 @@ import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -537,6 +538,7 @@ class RoomActivity : AppCompatActivity() {
             false
         )
         exoPlayer?.setWakeMode(C.WAKE_MODE_NETWORK)
+        exoPlayer?.setSeekParameters(SeekParameters.EXACT)
         exoPlayer?.addListener(exoListener)
         playerView = PlayerView(this).apply {
             player = exoPlayer
@@ -945,13 +947,16 @@ class RoomActivity : AppCompatActivity() {
 
         if (by == myDeviceId()) return
         showRemoteNotice(snapshot, by, actionTs)
-        if (actionTs <= lastAppliedTs) return
-        lastAppliedTs = actionTs
         val rawElapsed = if (playing && actionTs > 0) {
             (System.currentTimeMillis() - actionTs) / 1000.0
         } else 0.0
         val elapsed = rawElapsed.coerceIn(0.0, 4.0)
-        considerRemote(position + elapsed, playing)
+        val target = position + elapsed
+        val local = if (usingExo) (exoPlayer?.currentPosition ?: 0L) / 1000.0 else Double.NaN
+        val jumped = local.isNaN() || kotlin.math.abs(local - target) > 2.0
+        if (actionTs <= lastAppliedTs && !jumped) return
+        lastAppliedTs = actionTs.coerceAtLeast(lastAppliedTs)
+        considerRemote(target, playing)
     }
 
     private fun considerRemote(target: Double, playing: Boolean) {
@@ -1089,6 +1094,7 @@ class RoomActivity : AppCompatActivity() {
             val notice = if (deltaSec > 0) "+10 by ${myName()}" else "-10 by ${myName()}"
             pushState(target, exoPlayer?.playWhenReady == true, notice)
             applyingRemote = true
+            holdRoomClockUntil = System.currentTimeMillis() + 6000
             exoPlayer?.seekTo((target * 1000).toLong())
             playerContainer.postDelayed({ applyingRemote = false }, 400)
             flash(notice)
@@ -1480,12 +1486,16 @@ class RoomActivity : AppCompatActivity() {
         }
         val factory = ProgressiveMediaSource.Factory(http)
         val video = factory.createMediaSource(MediaItem.fromUri(videoUrl))
-        val source = if (audioUrl == null) video else MergingMediaSource(video, factory.createMediaSource(MediaItem.fromUri(audioUrl)))
+        val separateAudio = audioUrl?.takeIf { !isMuxedVideo(videoUrl) }
+        val source = if (separateAudio == null) video else MergingMediaSource(true, true, video, factory.createMediaSource(MediaItem.fromUri(separateAudio)))
         val player = ExoPlayer.Builder(this).build()
         player.setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
             false
         )
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            .build()
         player.volume = 0f
         player.setWakeMode(C.WAKE_MODE_NETWORK)
         player.addListener(object : Player.Listener {
@@ -1539,6 +1549,9 @@ class RoomActivity : AppCompatActivity() {
         syncHistory()
         val old = exoPlayer
         old?.removeListener(exoListener)
+        ready.trackSelectionParameters = ready.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .build()
         ready.volume = 1f
         ready.addListener(exoListener)
         exoPlayer = ready
@@ -1784,8 +1797,11 @@ class RoomActivity : AppCompatActivity() {
 
     private fun showWeb() {
         usingExo = false
-        exoPlayer?.pause()
+        exoPlayer?.playWhenReady = false
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
         playerView?.visibility = View.GONE
+        playerWebView.onResume()
         playerWebView.visibility = View.VISIBLE
     }
 
@@ -1802,8 +1818,7 @@ class RoomActivity : AppCompatActivity() {
     ) {
         usingExo = true
         youtubeMode = false
-        playerWebView.visibility = View.GONE
-        playerWebView.loadUrl("about:blank")
+        quietWebPlayers()
         playerView?.visibility = View.VISIBLE
         val startMs = (startSec * 1000).toLong().coerceAtLeast(0L)
         val http = DefaultHttpDataSource.Factory()
@@ -1815,15 +1830,32 @@ class RoomActivity : AppCompatActivity() {
             http.setDefaultRequestProperties(mapOf("Referer" to referer, "Origin" to referer.trimEnd('/')))
         }
         val factory = ProgressiveMediaSource.Factory(http)
+        val separateAudio = audioUrl?.takeIf { !isMuxedVideo(videoUrl) }
         val video = factory.createMediaSource(MediaItem.fromUri(videoUrl))
-        val source = if (audioUrl == null) {
+        val source = if (separateAudio == null) {
             video
         } else {
-            MergingMediaSource(video, factory.createMediaSource(MediaItem.fromUri(audioUrl)))
+            MergingMediaSource(true, true, video, factory.createMediaSource(MediaItem.fromUri(separateAudio)))
         }
+        exoPlayer?.playWhenReady = false
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
         exoPlayer?.setMediaSource(source, startMs)
         exoPlayer?.prepare()
         exoPlayer?.playWhenReady = playing
+    }
+
+    private fun isMuxedVideo(url: String): Boolean {
+        val itag = Regex("[?&]itag=(\\d+)").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: return false
+        return itag == 18 || itag == 22 || itag == 37
+    }
+
+    private fun quietWebPlayers() {
+        if (::streamExtractor.isInitialized) streamExtractor.cancel()
+        if (!::playerWebView.isInitialized) return
+        playerWebView.onPause()
+        playerWebView.loadUrl("about:blank")
+        playerWebView.visibility = View.GONE
     }
 
     private fun playYoutube(id: String, startSec: Double, playing: Boolean) {
@@ -1835,7 +1867,11 @@ class RoomActivity : AppCompatActivity() {
         extractorBusyForPlayback = true
         playerPlaceholder.visibility = View.VISIBLE
         playerPlaceholder.text = "Loading video…"
-        playerWebView.visibility = View.GONE
+        if (::playerWebView.isInitialized) {
+            playerWebView.onPause()
+            playerWebView.loadUrl("about:blank")
+            playerWebView.visibility = View.GONE
+        }
         streamExtractor.extractYoutube(id, playbackQuality()) { video, audio ->
             extractorBusyForPlayback = false
             if (loadedUrl == null || youtubeId(loadedUrl!!) != id) return@extractYoutube

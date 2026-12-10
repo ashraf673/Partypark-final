@@ -49,7 +49,7 @@ class StreamExtractor(private val host: FrameLayout) {
             onResult(pair.first, pair.second)
         }
 
-        val view = makeWeb(blockVideoPlayback = false) { url ->
+        val view = makeWeb(blockVideoPlayback = true) { url ->
             if (gen != generation || !url.contains("videoplayback")) return@makeWeb
             val clean = stripPlaybackParams(url)
             val itag = itagOf(clean)
@@ -75,7 +75,7 @@ class StreamExtractor(private val host: FrameLayout) {
         view.loadUrl("https://www.youtube.com/embed/$videoId?autoplay=1&mute=1&playsinline=1&vq=$vq")
         main.postDelayed({
             if (gen != generation || progressive.isNotEmpty() || videos.isNotEmpty()) return@postDelayed
-            web?.loadUrl("https://m.youtube.com/watch?v=$videoId")
+            web?.loadUrl("https://m.youtube.com/watch?v=$videoId&mute=1")
         }, 4000)
         main.postDelayed({ if (gen == generation) finish() }, 10000)
     }
@@ -135,15 +135,15 @@ class StreamExtractor(private val host: FrameLayout) {
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 view?.evaluateJavascript(
-                    "(function(){var v=document.querySelector('video');if(v){v.muted=true;v.play&&v.play();}})()",
+                    "(function(){var nodes=document.querySelectorAll('video,audio');for(var i=0;i<nodes.length;i++){nodes[i].muted=true;nodes[i].volume=0;nodes[i].pause();}})()",
                     null
                 )
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val url = request.url.toString()
-                if (url.contains("videoplayback") || url.contains("googleusercontent.com")) onUrl(url)
-                if (blockVideoPlayback && url.contains("videoplayback")) {
+                if (url.contains("videoplayback") || url.contains("googlevideo.com")) onUrl(url)
+                if (blockVideoPlayback && (url.contains("videoplayback") || url.contains("mime=audio") || url.contains("mime=video"))) {
                     return WebResourceResponse("video/mp4", null, ByteArrayInputStream(ByteArray(0)))
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -159,7 +159,13 @@ class StreamExtractor(private val host: FrameLayout) {
     private fun destroyWeb() {
         val view = web ?: return
         web = null
-        view.stopLoading()
+        try {
+            view.onPause()
+            view.pauseTimers()
+            view.loadUrl("about:blank")
+            view.stopLoading()
+        } catch (_: Exception) {
+        }
         host.removeView(view)
         view.destroy()
     }
