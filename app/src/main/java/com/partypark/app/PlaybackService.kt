@@ -10,7 +10,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 
 /** Holds playback after Home, with previous, pause, and next for the whole room. */
@@ -103,12 +102,7 @@ class PlaybackService : Service() {
         private var playing: Boolean = true
 
         fun start(context: Context, title: String, playing: Boolean) {
-            trackTitle = title
-            this.playing = playing
-            val intent = Intent(context, PlaybackService::class.java)
-                .putExtra(EXTRA_TITLE, title)
-                .putExtra(EXTRA_PLAYING, playing)
-            ContextCompat.startForegroundService(context, intent)
+            context.stopService(Intent(context, PlaybackService::class.java))
         }
 
         fun stop(context: Context) {

@@ -1,18 +1,13 @@
 package com.partypark.app
 
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -32,11 +27,8 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.PopupMenu
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -166,11 +158,6 @@ class RoomActivity : AppCompatActivity() {
     private val adminIds = mutableSetOf<String>()
     private val onlineMembers = mutableListOf<OnlineMember>()
     private val memberPhotos = HashMap<String, String>()
-    private var messagesLiveAfter = 0L
-    private val messageNotices = ArrayDeque<String>()
-    private val messageNotificationPermission = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { }
     private var roomMetaListener: ValueEventListener? = null
     private var kickedListener: ValueEventListener? = null
     private var clockListener: ValueEventListener? = null
@@ -360,8 +347,7 @@ class RoomActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (lobbyLayout.visibility == View.VISIBLE) refreshRooms()
-        messageNotices.clear()
-        getSystemService(NotificationManager::class.java).cancel(MESSAGE_NOTIFICATION_ID)
+        getSystemService(android.app.NotificationManager::class.java).cancel(88021)
     }
 
     override fun onPause() {
@@ -715,7 +701,6 @@ class RoomActivity : AppCompatActivity() {
         playerContainer.postDelayed(armOverlay, 1200)
         listenToRoom(code)
         publishMyPhoto()
-        askMessageNotifications()
         applyOrientation()
         if (wipeRoom) {
             wipeRoom = false
@@ -737,7 +722,6 @@ class RoomActivity : AppCompatActivity() {
         chatAdapter.notifyDataSetChanged()
         if (messages.isNotEmpty()) chatList.scrollToPosition(messages.lastIndex)
         onlineCount.text = EmergencyRoom.members(this).toString()
-        askMessageNotifications()
         hidePlayerControls()
         val savedUrl = EmergencyRoom.url(this)
         if (savedUrl.isBlank()) {
@@ -770,13 +754,10 @@ class RoomActivity : AppCompatActivity() {
     private fun listenToRoom(code: String) {
         stopListening()
         listeningCode = code
-        messagesLiveAfter = System.currentTimeMillis()
 
         messageListener = object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
-                val msg = messageFrom(snapshot)
-                val added = upsertMessage(msg)
-                if (added) notifyRoomMessage(msg)
+                upsertMessage(messageFrom(snapshot))
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
                 upsertMessage(messageFrom(snapshot))
@@ -2651,12 +2632,6 @@ class RoomActivity : AppCompatActivity() {
         if (::replyBar.isInitialized) replyBar.visibility = View.GONE
     }
 
-    private fun askMessageNotifications() {
-        if (Build.VERSION.SDK_INT < 33) return
-        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
-        messageNotificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-    }
-
     private fun publishMyPhoto() {
         if (emergencyMode) return
         val code = currentRoomCode ?: return
@@ -2668,58 +2643,6 @@ class RoomActivity : AppCompatActivity() {
                 db.child("rooms").child(code).child("members").child(id).child("photo").setValue(photo)
             }
         }.start()
-    }
-
-    private fun notifyRoomMessage(msg: ChatMessage) {
-        if (msg.kind != "chat") return
-        if (msg.senderId == myDeviceId() || (msg.senderId.isEmpty() && msg.name == myName())) return
-        if (msg.ts < messagesLiveAfter - 3000L) return
-        if (AppForeground.visible()) return
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
-        val manager = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                "room_messages",
-                "Room messages",
-                NotificationManager.IMPORTANCE_HIGH
-            )
-            channel.description = "Messages from people in your room"
-            channel.enableVibration(true)
-            manager.createNotificationChannel(channel)
-        }
-        val room = if (::roomNameText.isInitialized) roomNameText.text.toString().ifBlank { "Partypark" } else "Partypark"
-        val line = "${msg.name}: ${msg.text}"
-        messageNotices.add(line)
-        while (messageNotices.size > 6) messageNotices.removeFirst()
-        val code = currentRoomCode
-        val open = Intent(this, RoomActivity::class.java).apply {
-            if (!code.isNullOrBlank()) putExtra("room_code", code)
-            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        val pending = PendingIntent.getActivity(
-            this,
-            MESSAGE_NOTIFICATION_ID,
-            open,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val style = NotificationCompat.InboxStyle().setSummaryText(room)
-        messageNotices.forEach { style.addLine(it) }
-        val face = ProfilePhoto.circle(memberPhotos[msg.senderId], msg.name, dp(64))
-        val notification = NotificationCompat.Builder(this, "room_messages")
-            .setSmallIcon(R.drawable.ic_people)
-            .setLargeIcon(face)
-            .setContentTitle(msg.name.ifBlank { room })
-            .setContentText(msg.text)
-            .setStyle(style)
-            .setSubText(room)
-            .setAutoCancel(true)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setContentIntent(pending)
-            .build()
-        manager.notify(MESSAGE_NOTIFICATION_ID, notification)
     }
 
     private fun showProfile(id: String, name: String) {
@@ -3086,7 +3009,6 @@ class RoomActivity : AppCompatActivity() {
 
     companion object {
         private const val APP_ORIGIN = "https://partypark.app"
-        private const val MESSAGE_NOTIFICATION_ID = 88021
         private val QUICK_REACTIONS = listOf("\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDE22")
         private val MORE_REACTIONS = listOf("\uD83D\uDD25", "\uD83D\uDC4F", "\uD83D\uDE2E", "\uD83C\uDF89", "\uD83D\uDE4F", "\uD83D\uDE0E", "\uD83E\uDD23", "\uD83D\uDE0D")
     }
