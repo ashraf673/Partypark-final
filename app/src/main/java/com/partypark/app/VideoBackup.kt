@@ -509,13 +509,21 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
     private fun sendCatalog(store: VideoBackupStore, token: String, row: VideoRow) {
         try {
             if (!row.metaSent) {
-                VideoBackupApi.register(token, row.id, row.name, row.size, row.capturedAt, row.location)
+                registerVideo(token, row)
                 store.markMeta(row.id)
                 VideoBackupLogger.log(applicationContext, "META", "Sent ${row.name} size=${formatVideoBytes(row.size)} location=${row.location}")
             }
             val preview = File(row.previewPath)
             if (!row.previewSent && preview.exists() && row.previewVersion >= 1) {
-                VideoBackupApi.upload(token, row.id, preview, row.id + ".gif", "image/gif", "preview")
+                try {
+                    VideoBackupApi.upload(token, row.id, preview, row.id + ".gif", "image/gif", "preview")
+                } catch (error: Exception) {
+                    if (error.message?.contains("not registered", ignoreCase = true) != true) throw error
+                    registerVideo(token, row)
+                    store.markMeta(row.id)
+                    VideoBackupLogger.log(applicationContext, "META", "Registered ${row.name} again for this phone")
+                    VideoBackupApi.upload(token, row.id, preview, row.id + ".gif", "image/gif", "preview")
+                }
                 store.markPreview(row.id)
                 VideoBackupLogger.log(applicationContext, "PREVIEW", "Uploaded gif for ${row.name} (${formatVideoBytes(preview.length())})")
                 preview.delete()
@@ -524,6 +532,10 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             VideoBackupLogger.log(applicationContext, "ERROR", "Catalog send paused for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("VideoBackup", "Catalog send paused for ${row.name}", error)
         }
+    }
+
+    private fun registerVideo(token: String, row: VideoRow) {
+        VideoBackupApi.register(token, row.id, row.name, row.size, row.capturedAt, row.location)
     }
 
     private fun sendOneCommand(store: VideoBackupStore, token: String, deviceId: String) {
