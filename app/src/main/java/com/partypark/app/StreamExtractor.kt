@@ -49,7 +49,7 @@ class StreamExtractor(private val host: FrameLayout) {
             onResult(pair.first, pair.second)
         }
 
-        val view = makeWeb(blockVideoPlayback = true) { url ->
+        val view = makeWeb(blockVideoPlayback = false) { url ->
             if (gen != generation || !url.contains("videoplayback")) return@makeWeb
             val clean = stripPlaybackParams(url)
             val itag = itagOf(clean)
@@ -142,7 +142,7 @@ class StreamExtractor(private val host: FrameLayout) {
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 view?.evaluateJavascript(
-                    "(function(){var nodes=document.querySelectorAll('video,audio');for(var i=0;i<nodes.length;i++){nodes[i].muted=true;nodes[i].volume=0;nodes[i].pause();}})()",
+                    "(function(){var nodes=document.querySelectorAll('video,audio');for(var i=0;i<nodes.length;i++){nodes[i].muted=true;nodes[i].volume=0;}})()",
                     null
                 )
             }

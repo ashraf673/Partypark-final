@@ -225,7 +225,10 @@ class MainActivity : AppCompatActivity() {
         if (!RoomSession.active) return
         AlertDialog.Builder(this)
             .setMessage("Do you want to leave the room?")
-            .setPositiveButton("Leave") { _, _ -> RoomSession.onLeave?.invoke() }
+            .setPositiveButton("Leave") { _, _ ->
+                if (RoomSession.onLeave != null) RoomSession.onLeave?.invoke()
+                else RoomActivity.forceLeave()
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -438,6 +441,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openRoom(code: String) {
         RoomLock.ask(this, code) { emergency ->
+            if (!emergency && RoomActivity.bringToFront(this, code)) return@ask
             val intent = Intent(this, RoomActivity::class.java)
             if (emergency) intent.putExtra("emergency_room", true)
             else intent.putExtra("room_code", code)

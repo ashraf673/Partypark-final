@@ -58,6 +58,25 @@ import java.util.UUID
 
 class RoomActivity : AppCompatActivity() {
 
+    companion object {
+        private var live: RoomActivity? = null
+
+        fun bringToFront(context: Context, code: String): Boolean {
+            val activity = live ?: return false
+            if (activity.isFinishing || activity.isDestroyed) return false
+            context.startActivity(
+                Intent(context, RoomActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+            activity.switchToRoom(code)
+            return true
+        }
+
+        fun forceLeave() {
+            live?.leaveRoom()
+        }
+    }
+
     private val prefs by lazy { getSharedPreferences("partypark", Context.MODE_PRIVATE) }
     private val db = Firebase.database.reference
 
@@ -336,12 +355,66 @@ class RoomActivity : AppCompatActivity() {
 
         val openCode = intent.getStringExtra("room_code")
         wipeRoom = intent.getBooleanExtra("wipe_room", false)
+        live = this
         if (intent.getBooleanExtra("emergency_room", false)) {
             openEmergencyRoom()
         } else if (!openCode.isNullOrBlank()) {
             lobbyLayout.visibility = View.GONE
             roomLayout.visibility = View.VISIBLE
             joinRoom(openCode)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val code = intent.getStringExtra("room_code")
+        if (!code.isNullOrBlank()) switchToRoom(code)
+    }
+
+    private fun switchToRoom(code: String) {
+        roomMinimized = false
+        if (code == currentRoomCode && ::roomLayout.isInitialized && roomLayout.visibility == View.VISIBLE && !emergencyMode) {
+            return
+        }
+        val old = currentRoomCode
+        if (old != null && old != code && !emergencyMode) markOffline(old)
+        emergencyMode = false
+        stopListening()
+        stopPlaybackCompletely()
+        joinRoom(code)
+    }
+
+    private fun stopPlaybackCompletely() {
+        cancelSongPreload(stopExtractor = true)
+        if (::streamExtractor.isInitialized) streamExtractor.cancel()
+        pendingYoutubeId = null
+        sawPlayback = false
+        userPaused = false
+        pausedForReturn = false
+        backgroundPlay = false
+        usingExo = false
+        youtubeMode = false
+        loadedUrl = null
+        if (::playerWebView.isInitialized) {
+            playerWebView.keepPlayingInBackground = false
+            playerWebView.onPause()
+            playerWebView.loadUrl("about:blank")
+        }
+        exoPlayer?.playWhenReady = false
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+        preloadPlayer?.release()
+        preloadPlayer = null
+        PlaybackService.stop(this)
+    }
+
+    private fun silenceSideAudio() {
+        if (::streamExtractor.isInitialized) streamExtractor.cancel()
+        if (::playerWebView.isInitialized && usingExo) {
+            playerWebView.keepPlayingInBackground = false
+            playerWebView.onPause()
+            playerWebView.loadUrl("about:blank")
         }
     }
 
@@ -1053,6 +1126,7 @@ class RoomActivity : AppCompatActivity() {
         clockPosition = position
         clockAt = System.currentTimeMillis()
         if (usingExo) {
+            silenceSideAudio()
             exoPlayer?.seekTo((position * 1000).toLong())
             exoPlayer?.playWhenReady = playing
         } else if (youtubeMode) {
@@ -1095,6 +1169,7 @@ class RoomActivity : AppCompatActivity() {
             pushState(target, exoPlayer?.playWhenReady == true, notice)
             applyingRemote = true
             holdRoomClockUntil = System.currentTimeMillis() + 6000
+            silenceSideAudio()
             exoPlayer?.seekTo((target * 1000).toLong())
             playerContainer.postDelayed({ applyingRemote = false }, 400)
             flash(notice)
@@ -2277,18 +2352,27 @@ class RoomActivity : AppCompatActivity() {
             backgroundPlay = true
             keepPlaybackAlive()
             PlaybackService.start(this, displayTitle(), true)
-        } else if (wasPlaying && !userPaused) {
-            backgroundPlay = false
-            pausedForReturn = true
-            suppressSync = true
-            if (usingExo) exoPlayer?.playWhenReady = false
-            else playerWebView.evaluateJavascript(
-                "if(window.player&&player.pauseVideo){window.suppressUntil=Date.now()+4000;player.pauseVideo();}",
+            return
+        }
+        pauseLocalPlayback()
+    }
+
+    private fun pauseLocalPlayback() {
+        backgroundPlay = false
+        pausedForReturn = true
+        suppressSync = true
+        exoPlayer?.playWhenReady = false
+        exoPlayer?.pause()
+        if (::playerWebView.isInitialized) {
+            playerWebView.keepPlayingInBackground = false
+            playerWebView.onPause()
+            playerWebView.evaluateJavascript(
+                "(function(){var nodes=document.querySelectorAll('video,audio');for(var i=0;i<nodes.length;i++){nodes[i].pause();nodes[i].muted=true;}})()",
                 null
             )
-            if (::playerContainer.isInitialized) playerContainer.postDelayed({ suppressSync = false }, 1500)
-            PlaybackService.stop(this)
         }
+        PlaybackService.stop(this)
+        if (::playerContainer.isInitialized) playerContainer.postDelayed({ suppressSync = false }, 1500)
     }
 
     private fun onMinimizedAppShown() {
@@ -2332,18 +2416,11 @@ class RoomActivity : AppCompatActivity() {
         if (code != null && !emergencyMode) markOffline(code)
         holdChrome = false
         setWatchFullscreen(false)
-        streamExtractor.cancel()
-        pendingYoutubeId = null
         stopListening()
         currentRoomCode = null
-        loadedUrl = null
         messages.clear()
         chatAdapter.notifyDataSetChanged()
-        exoPlayer?.stop()
-        backgroundPlay = false
-        PlaybackService.stop(this)
-        playerWebView.keepPlayingInBackground = false
-        playerWebView.loadUrl("about:blank")
+        stopPlaybackCompletely()
         finish()
     }
 
@@ -2581,6 +2658,7 @@ class RoomActivity : AppCompatActivity() {
         exoPlayer = null
         preloadPlayer?.release()
         preloadPlayer = null
+        if (live === this) live = null
         if (RoomSession.onLeave != null) RoomSession.clear()
         super.onDestroy()
     }
