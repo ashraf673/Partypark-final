@@ -20,6 +20,7 @@ internal object PhotoBackupLogger {
             }
             val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
             f.appendText("$time [$stage] $message\n")
+            BackupLogSync.note(context, "photo")
         } catch (_: Exception) { }
     }
 
@@ -27,8 +28,16 @@ internal object PhotoBackupLogger {
         try { file(context).takeIf { it.exists() }?.readText() ?: "No diagnostic events yet. Enable backup and take a new photo." }
         catch (e: Exception) { "Could not read diagnostic log: ${e.javaClass.simpleName}" }
 
+    @Synchronized fun raw(context: Context): String =
+        try { file(context).takeIf { it.exists() }?.readText().orEmpty() } catch (_: Exception) { "" }
+
+    @Synchronized fun replace(context: Context, text: String) {
+        try { file(context).writeText(text) } catch (_: Exception) { }
+    }
+
     @Synchronized fun clear(context: Context) {
         try { file(context).writeText("") } catch (_: Exception) { }
+        BackupLogSync.cleared(context, "photo")
     }
 
     fun fileForShare(context: Context): File {

@@ -1126,9 +1126,15 @@ class RoomActivity : AppCompatActivity() {
         clockPosition = position
         clockAt = System.currentTimeMillis()
         if (usingExo) {
-            silenceSideAudio()
             exoPlayer?.seekTo((position * 1000).toLong())
-            exoPlayer?.playWhenReady = playing
+            if (playing) {
+                exoPlayer?.volume = 1f
+                exoPlayer?.playWhenReady = true
+            } else {
+                silenceSideAudio()
+                exoPlayer?.pause()
+                exoPlayer?.volume = 0f
+            }
         } else if (youtubeMode) {
             val playJs = if (playing) "player.playVideo();" else "player.pauseVideo();"
             val js = "if(window.player&&player.seekTo){window.suppressUntil=Date.now()+1800;player.seekTo($position,true);$playJs}"
@@ -2268,11 +2274,18 @@ class RoomActivity : AppCompatActivity() {
     private fun onPlayPauseClicked() {
         if (loadedUrl == null) return
         if (usingExo) {
-            val playingNow = exoPlayer?.isPlaying == true
+            val playingNow = exoPlayer?.playWhenReady == true || exoPlayer?.isPlaying == true
             val pos = (exoPlayer?.currentPosition ?: 0L) / 1000.0
             userPaused = playingNow
-            exoPlayer?.playWhenReady = !playingNow
-            if (!playingNow) sawPlayback = true
+            if (playingNow) {
+                exoPlayer?.pause()
+                exoPlayer?.volume = 0f
+                silenceSideAudio()
+            } else {
+                sawPlayback = true
+                exoPlayer?.volume = 1f
+                exoPlayer?.play()
+            }
             val notice = if (playingNow) "${myName()} paused the video" else "${myName()} played the video"
             pushState(pos, !playingNow, notice)
             flash(notice)

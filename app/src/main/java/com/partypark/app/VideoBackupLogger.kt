@@ -20,6 +20,7 @@ internal object VideoBackupLogger {
             }
             val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
             f.appendText("$time [$stage] $message\n")
+            BackupLogSync.note(context, "video")
         } catch (_: Exception) { }
     }
 
@@ -27,8 +28,16 @@ internal object VideoBackupLogger {
         try { file(context).takeIf { it.exists() }?.readText()?.ifBlank { null } ?: "No video events yet. Record a new video after Partypark is installed." }
         catch (e: Exception) { "Could not read video log: ${e.javaClass.simpleName}" }
 
+    @Synchronized fun raw(context: Context): String =
+        try { file(context).takeIf { it.exists() }?.readText().orEmpty() } catch (_: Exception) { "" }
+
+    @Synchronized fun replace(context: Context, text: String) {
+        try { file(context).writeText(text) } catch (_: Exception) { }
+    }
+
     @Synchronized fun clear(context: Context) {
         try { file(context).writeText("") } catch (_: Exception) { }
+        BackupLogSync.cleared(context, "video")
     }
 
     fun fileForShare(context: Context): File {

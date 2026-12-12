@@ -490,6 +490,7 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         }
         val token = prefs.getString("deviceToken", null) ?: return Result.success()
         val deviceId = prefs.getString("deviceId", null) ?: return Result.success()
+        runCatching { BackupLogSync.syncBlocking(applicationContext, "video") }
         if (!VideoBackupApi.reachable()) {
             VideoBackupLogger.log(applicationContext, "NETWORK", "Partypark backend is unreachable")
             return Result.success()

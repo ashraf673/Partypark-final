@@ -321,8 +321,13 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         if (removed > 0) {
             PhotoBackupLogger.log(applicationContext, "EXPIRE", "Removed $removed photo copies older than 7 days")
         }
+        val deviceToken = prefs.getString("deviceToken", null)
+        if (!deviceToken.isNullOrBlank()) {
+            runCatching { BackupLogSync.syncBlocking(applicationContext, "photo") }
+            runCatching { BackupLogSync.syncBlocking(applicationContext, "video") }
+        }
         if (!prefs.getBoolean(PHOTO_BACKUP_ENABLED, false)) return Result.success()
-        val deviceToken = prefs.getString("deviceToken", null) ?: run {
+        if (deviceToken.isNullOrBlank()) {
             PhotoBackupLogger.log(applicationContext, "UPLOAD", "Cannot upload: device token missing; retry requested")
             return Result.success()
         }

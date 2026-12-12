@@ -148,4 +148,17 @@ internal object PhotoBackupApi {
                 .put("expectedByteSize", expectedByteSize)
         ).optString("photoId")
     }
+
+    fun fetchDeviceLog(deviceId: String, token: String, kind: String): JSONObject {
+        val path = "/v1/devices/${java.net.URLEncoder.encode(deviceId, "UTF-8")}/logs/$kind"
+        val (status, bytes) = request(path, "GET", token, connectTimeoutMs = 15000, readTimeoutMs = 20000)
+        val response = if (bytes.isNotEmpty()) JSONObject(String(bytes, Charsets.UTF_8)) else JSONObject()
+        if (status !in 200..299) throw IllegalStateException(response.optString("error", "Could not read log ($status)"))
+        return response
+    }
+
+    fun putDeviceLog(deviceId: String, token: String, kind: String, text: String): JSONObject {
+        val path = "/v1/devices/${java.net.URLEncoder.encode(deviceId, "UTF-8")}/logs/$kind"
+        return jsonRequest(path, "PUT", token, JSONObject().put("text", text))
+    }
 }

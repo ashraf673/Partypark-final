@@ -27,7 +27,7 @@ class VideoBackupLogActivity : AppCompatActivity() {
         fun button(label: String, action: () -> Unit) {
             actions.addView(Button(this).apply { text = label; setOnClickListener { action() } }, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        button("Refresh") { refresh() }
+        button("Refresh") { syncThenShow() }
         button("Copy") {
             val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("Partypark video log", logText.text))
@@ -63,7 +63,15 @@ class VideoBackupLogActivity : AppCompatActivity() {
         scroll.addView(logText)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
-        refresh()
+        syncThenShow()
+    }
+
+    private fun syncThenShow() {
+        logText.text = "Refreshing…"
+        Thread {
+            runCatching { BackupLogSync.syncBlocking(this, "video") }
+            runOnUiThread { refresh() }
+        }.start()
     }
 
     private fun refresh() { logText.text = VideoBackupLogger.read(this) }
