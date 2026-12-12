@@ -58,25 +58,6 @@ import java.util.UUID
 
 class RoomActivity : AppCompatActivity() {
 
-    companion object {
-        private var live: RoomActivity? = null
-
-        fun bringToFront(context: Context, code: String): Boolean {
-            val activity = live ?: return false
-            if (activity.isFinishing || activity.isDestroyed) return false
-            context.startActivity(
-                Intent(context, RoomActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            )
-            activity.switchToRoom(code)
-            return true
-        }
-
-        fun forceLeave() {
-            live?.leaveRoom()
-        }
-    }
-
     private val prefs by lazy { getSharedPreferences("partypark", Context.MODE_PRIVATE) }
     private val db = Firebase.database.reference
 
@@ -3138,6 +3119,22 @@ class RoomActivity : AppCompatActivity() {
         private const val APP_ORIGIN = "https://partypark.app"
         private val QUICK_REACTIONS = listOf("\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDE22")
         private val MORE_REACTIONS = listOf("\uD83D\uDD25", "\uD83D\uDC4F", "\uD83D\uDE2E", "\uD83C\uDF89", "\uD83D\uDE4F", "\uD83D\uDE0E", "\uD83E\uDD23", "\uD83D\uDE0D")
+        private var live: RoomActivity? = null
+
+        fun bringToFront(context: Context, code: String): Boolean {
+            val activity = live ?: return false
+            if (activity.isFinishing || activity.isDestroyed) return false
+            context.startActivity(
+                Intent(context, RoomActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+            activity.switchToRoom(code)
+            return true
+        }
+
+        fun forceLeave() {
+            live?.leaveRoom()
+        }
     }
 }
 
