@@ -1863,6 +1863,7 @@ class RoomActivity : AppCompatActivity() {
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
         playerView?.visibility = View.GONE
+        playerWebView.resumeTimers()
         playerWebView.onResume()
         playerWebView.visibility = View.VISIBLE
     }

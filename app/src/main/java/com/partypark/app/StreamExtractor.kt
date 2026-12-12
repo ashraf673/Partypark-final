@@ -142,7 +142,7 @@ class StreamExtractor(private val host: FrameLayout) {
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 view?.evaluateJavascript(
-                    "(function(){var nodes=document.querySelectorAll('video,audio');for(var i=0;i<nodes.length;i++){nodes[i].muted=true;nodes[i].volume=0;}})()",
+                    "(function(){var nodes=document.querySelectorAll('video,audio');for(var i=0;i<nodes.length;i++){nodes[i].muted=true;nodes[i].volume=0;if(nodes[i].play)nodes[i].play();}})()",
                     null
                 )
             }
@@ -168,7 +168,7 @@ class StreamExtractor(private val host: FrameLayout) {
         web = null
         try {
             view.onPause()
-            view.pauseTimers()
+            view.resumeTimers()
             view.loadUrl("about:blank")
             view.stopLoading()
         } catch (_: Exception) {
