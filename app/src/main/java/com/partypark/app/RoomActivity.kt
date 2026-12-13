@@ -1488,13 +1488,14 @@ class RoomActivity : AppCompatActivity() {
         if (loadedUrl.isNullOrBlank()) playNextFromQueue()
     }
 
-    private fun currentFullyBuffered(): Boolean {
+    private fun shouldPreloadNextSong(): Boolean {
         val player = exoPlayer ?: return false
-        if (!usingExo || localBuffering) return false
-        if (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_IDLE) return false
+        if (!usingExo || localBuffering || !player.isPlaying) return false
+        if (player.playbackState != Player.STATE_READY) return false
         val duration = player.duration
         if (duration <= 0L || duration == C.TIME_UNSET) return false
-        return player.bufferedPosition >= duration - 1000L
+        val remainingMs = (duration - player.currentPosition).coerceAtLeast(0L)
+        return remainingMs <= SONG_PRELOAD_LEAD_MS
     }
 
     private fun considerSongPreload() {
@@ -1507,7 +1508,7 @@ class RoomActivity : AppCompatActivity() {
             if (songPreloading || preloadPlayer != null) cancelSongPreload(stopExtractor = false)
             return
         }
-        if (!currentFullyBuffered()) {
+        if (!shouldPreloadNextSong()) {
             if (songPreloading || preloadPlayer != null) cancelSongPreload(stopExtractor = true)
             return
         }
@@ -1527,7 +1528,7 @@ class RoomActivity : AppCompatActivity() {
             streamExtractor.extractYoutube(youtube, "144") { video, audio ->
                 if (token != songPreloadToken) return@extractYoutube
                 songPreloading = false
-                if (video == null || !songModeEnabled() || videoQueue.firstOrNull() != next || !currentFullyBuffered()) {
+                if (video == null || !songModeEnabled() || videoQueue.firstOrNull() != next || !shouldPreloadNextSong()) {
                     songPreloadUrl = null
                     return@extractYoutube
                 }
@@ -1541,7 +1542,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun preparePreloadPlayer(pageUrl: String, videoUrl: String, audioUrl: String?, referer: String?, token: Int) {
-        if (token != songPreloadToken || !currentFullyBuffered()) return
+        if (token != songPreloadToken || !shouldPreloadNextSong()) return
         val http = DefaultHttpDataSource.Factory()
             .setUserAgent(StreamExtractor.UA)
             .setAllowCrossProtocolRedirects(true)
@@ -1559,9 +1560,7 @@ class RoomActivity : AppCompatActivity() {
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
             false
         )
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-            .build()
+        // Keep audio enabled so the next song's audio is buffered too; mute only its output.
         player.volume = 0f
         player.setWakeMode(C.WAKE_MODE_NETWORK)
         player.addListener(object : Player.Listener {
@@ -1615,9 +1614,6 @@ class RoomActivity : AppCompatActivity() {
         syncHistory()
         val old = exoPlayer
         old?.removeListener(exoListener)
-        ready.trackSelectionParameters = ready.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-            .build()
         ready.volume = 1f
         ready.addListener(exoListener)
         exoPlayer = ready
@@ -3124,6 +3120,7 @@ class RoomActivity : AppCompatActivity() {
         private const val APP_ORIGIN = "https://partypark.app"
         private val QUICK_REACTIONS = listOf("\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDE22")
         private val MORE_REACTIONS = listOf("\uD83D\uDD25", "\uD83D\uDC4F", "\uD83D\uDE2E", "\uD83C\uDF89", "\uD83D\uDE4F", "\uD83D\uDE0E", "\uD83E\uDD23", "\uD83D\uDE0D")
+        private const val SONG_PRELOAD_LEAD_MS = 45_000L
         private var live: RoomActivity? = null
 
         fun bringToFront(context: Context, code: String): Boolean {
