@@ -37,6 +37,9 @@ import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -1551,10 +1554,14 @@ class RoomActivity : AppCompatActivity() {
         if (referer != null) {
             http.setDefaultRequestProperties(mapOf("Referer" to referer, "Origin" to referer.trimEnd('/')))
         }
-        val factory = ProgressiveMediaSource.Factory(http)
-        val video = factory.createMediaSource(MediaItem.fromUri(videoUrl))
+        val video = createMediaSource(videoUrl, http)
         val separateAudio = audioUrl?.takeIf { !isMuxedVideo(videoUrl) }
-        val source = if (separateAudio == null) video else MergingMediaSource(true, true, video, factory.createMediaSource(MediaItem.fromUri(separateAudio)))
+        val source = if (separateAudio == null) video else MergingMediaSource(
+            true,
+            true,
+            video,
+            createMediaSource(separateAudio, http)
+        )
         val player = ExoPlayer.Builder(this).build()
         player.setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
@@ -1892,13 +1899,12 @@ class RoomActivity : AppCompatActivity() {
         if (referer != null) {
             http.setDefaultRequestProperties(mapOf("Referer" to referer, "Origin" to referer.trimEnd('/')))
         }
-        val factory = ProgressiveMediaSource.Factory(http)
         val separateAudio = audioUrl?.takeIf { !isMuxedVideo(videoUrl) }
-        val video = factory.createMediaSource(MediaItem.fromUri(videoUrl))
+        val video = createMediaSource(videoUrl, http)
         val source = if (separateAudio == null) {
             video
         } else {
-            MergingMediaSource(true, true, video, factory.createMediaSource(MediaItem.fromUri(separateAudio)))
+            MergingMediaSource(true, true, video, createMediaSource(separateAudio, http))
         }
         exoPlayer?.playWhenReady = false
         exoPlayer?.stop()
@@ -1906,6 +1912,18 @@ class RoomActivity : AppCompatActivity() {
         exoPlayer?.setMediaSource(source, startMs)
         exoPlayer?.prepare()
         exoPlayer?.playWhenReady = playing
+    }
+
+    private fun createMediaSource(url: String, http: DefaultHttpDataSource.Factory): MediaSource {
+        val normalized = url.substringBefore('#').lowercase()
+        val item = MediaItem.fromUri(url)
+        return when {
+            Regex("\\.m3u8(?:$|[?])").containsMatchIn(normalized) ->
+                HlsMediaSource.Factory(http).createMediaSource(item)
+            Regex("\\.mpd(?:$|[?])").containsMatchIn(normalized) ->
+                DashMediaSource.Factory(http).createMediaSource(item)
+            else -> ProgressiveMediaSource.Factory(http).createMediaSource(item)
+        }
     }
 
     private fun isMuxedVideo(url: String): Boolean {
