@@ -6,26 +6,78 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 
-/** Keeps the required, quiet foreground-service notification alive during background playback. */
+/**
+ * Owns the room's primary ExoPlayer. The Activity only attaches/detaches its PlayerView;
+ * the player is released here, when the service itself is actually destroyed.
+ */
 class PlaybackService : Service() {
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    inner class LocalBinder : Binder() {
+        val service: PlaybackService
+            get() = this@PlaybackService
+    }
+
+    private val binder = LocalBinder()
+    lateinit var player: ExoPlayer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(
+                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            )
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(20000)
+            .setReadTimeoutMs(20000)
+        player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, httpFactory)))
+            .build()
+            .apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build(),
+                    true
+                )
+                setWakeMode(C.WAKE_MODE_NETWORK)
+                setSeekParameters(SeekParameters.EXACT)
+            }
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    /** Transfer a prepared Song Mode player into service ownership. */
+    fun replacePlayer(replacement: ExoPlayer): ExoPlayer {
+        val previous = player
+        previous.clearVideoSurface()
+        player = replacement
+        return previous
+    }
+
+    fun removePlaybackNotification() {
+        stopForegroundCompat()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action
-        if (action == ACTION_STOP) {
-            stopInForeground()
+        if (intent?.action == ACTION_STOP) {
+            stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
-        }
-        if (action == ACTION_PREV || action == ACTION_NEXT || action == ACTION_TOGGLE) {
-            if (action == ACTION_TOGGLE) playing = !playing
-            onAction?.invoke(action)
         }
         val incomingTitle = intent?.getStringExtra(EXTRA_TITLE)
         if (!incomingTitle.isNullOrBlank()) trackTitle = incomingTitle
@@ -34,7 +86,7 @@ class PlaybackService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun stopInForeground() {
+    private fun stopForegroundCompat() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -64,17 +116,20 @@ class PlaybackService : Service() {
             .build()
     }
 
+    override fun onDestroy() {
+        if (::player.isInitialized) {
+            player.release()
+        }
+        super.onDestroy()
+    }
+
     companion object {
         private const val CHANNEL_ID = "partypark_playback"
         private const val NOTIFICATION_ID = 2
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_PLAYING = "playing"
         const val ACTION_STOP = "com.partypark.app.STOP_PLAYBACK"
-        const val ACTION_PREV = "com.partypark.app.PREV"
-        const val ACTION_NEXT = "com.partypark.app.NEXT"
-        const val ACTION_TOGGLE = "com.partypark.app.TOGGLE"
 
-        var onAction: ((String) -> Unit)? = null
         private var trackTitle: String = "Partypark"
         private var playing: Boolean = true
 
