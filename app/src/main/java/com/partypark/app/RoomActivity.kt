@@ -5,6 +5,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.ComponentName
+import android.content.ServiceConnection
+import android.os.IBinder
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.net.Uri
@@ -93,6 +96,37 @@ class RoomActivity : AppCompatActivity() {
 
     private var exoPlayer: ExoPlayer? = null
     private var playerView: PlayerView? = null
+    private var playbackService: PlaybackService? = null
+    private var playbackBound = false
+
+    private val playbackConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val local = binder as? PlaybackService.LocalBinder ?: return
+            if (isFinishing || isDestroyed) return
+            playbackService = local.service
+            exoPlayer?.removeListener(exoListener)
+            exoPlayer = local.service.player
+            setupExoPlayer()
+            if (!inBackground) local.service.removePlaybackNotification()
+            if (loadedUrl != null && exoPlayer?.playbackState == Player.STATE_ENDED) onTrackEnded()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            playerView?.player = null
+            exoPlayer?.removeListener(exoListener)
+            exoPlayer = null
+            playbackService = null
+        }
+    }
+
+    private fun bindPlaybackService() {
+        if (playbackBound) return
+        playbackBound = bindService(
+            Intent(this, PlaybackService::class.java),
+            playbackConnection,
+            Context.BIND_AUTO_CREATE
+        )
+    }
 
     private var currentRoomCode: String? = null
     private var loadedUrl: String? = null
@@ -260,7 +294,7 @@ class RoomActivity : AppCompatActivity() {
         roomsList.adapter = roomAdapter
 
         setupWebView()
-        setupExoPlayer()
+        bindPlaybackService()
         setupPlayerControls()
         gestureLayer.setOnTouchListener { _, event ->
             gestureDetector.onTouchEvent(event)
@@ -303,16 +337,6 @@ class RoomActivity : AppCompatActivity() {
             }
             refreshSongButton()
             if (!on) cancelSongPreload(stopExtractor = !extractorBusyForPlayback)
-        }
-        PlaybackService.onAction = { action ->
-            runOnUiThread {
-                when (action) {
-                    PlaybackService.ACTION_PREV -> playPrevious()
-                    PlaybackService.ACTION_NEXT -> playNextFromQueue(fromUser = true)
-                    PlaybackService.ACTION_TOGGLE -> onPlayPauseClicked()
-                }
-                refreshNotification()
-            }
         }
         findViewById<LinearLayout>(R.id.members_btn).setOnClickListener {
             if (emergencyMode) editEmergencyCount() else showMembers()
@@ -475,7 +499,7 @@ class RoomActivity : AppCompatActivity() {
         } else {
             pausedForReturn = false
         }
-        PlaybackService.stop(this)
+        playbackService?.removePlaybackNotification()
         super.onStart()
     }
 
@@ -576,37 +600,23 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun setupExoPlayer() {
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(
-                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-            )
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(20000)
-            .setReadTimeoutMs(20000)
-        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
-        exoPlayer = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .build()
-        exoPlayer?.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(C.USAGE_MEDIA)
-                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                .build(),
-            false
-        )
-        exoPlayer?.setWakeMode(C.WAKE_MODE_NETWORK)
-        exoPlayer?.setSeekParameters(SeekParameters.EXACT)
-        exoPlayer?.addListener(exoListener)
-        playerView = PlayerView(this).apply {
-            player = exoPlayer
-            useController = false
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            visibility = View.GONE
+        val sharedPlayer = exoPlayer ?: return
+        sharedPlayer.removeListener(exoListener)
+        sharedPlayer.addListener(exoListener)
+        if (playerView == null) {
+            playerView = PlayerView(this).apply {
+                player = sharedPlayer
+                useController = false
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                visibility = View.GONE
+            }
+            playerContainer.addView(playerView, 0)
+        } else {
+            playerView?.player = sharedPlayer
         }
-        playerContainer.addView(playerView, 0)
     }
 
     private fun mediaIsPlaying(): Boolean {
@@ -1623,6 +1633,8 @@ class RoomActivity : AppCompatActivity() {
         old?.removeListener(exoListener)
         ready.volume = 1f
         ready.addListener(exoListener)
+        val service = playbackService ?: return
+        val serviceOld = service.replacePlayer(ready)
         exoPlayer = ready
         playerView?.player = ready
         ready.playWhenReady = true
@@ -1633,7 +1645,7 @@ class RoomActivity : AppCompatActivity() {
         songPreloadReady = false
         songPreloadUrl = null
         songPreloading = false
-        old?.release()
+        serviceOld.release()
         loadedUrl = next
         rememberTitle(next)
         showPlayerBox(true)
@@ -2662,13 +2674,17 @@ class RoomActivity : AppCompatActivity() {
         if (::messageInput.isInitialized) messageInput.removeCallbacks(typingIdle)
         currentRoomCode?.let { markOffline(it) }
         if (::streamExtractor.isInitialized) streamExtractor.cancel()
-        backgroundPlay = false
-        PlaybackService.onAction = null
         PickBus.onRoomPick = null
-        PlaybackService.stop(this)
+        if (!backgroundPlay || !bgEnabled()) PlaybackService.stop(this)
         stopListening()
-        exoPlayer?.release()
+        exoPlayer?.removeListener(exoListener)
+        playerView?.player = null
         exoPlayer = null
+        if (playbackBound) {
+            unbindService(playbackConnection)
+            playbackBound = false
+        }
+        playbackService = null
         preloadPlayer?.release()
         preloadPlayer = null
         if (live === this) live = null
