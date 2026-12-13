@@ -247,10 +247,11 @@ class StreamService : Service() {
             }
 
             val status = mapOf(
+                "online" to true,
                 "battery" to batteryPct,
                 "networkType" to networkType,
                 "signalBars" to signalBars,
-                "lastSeen" to System.currentTimeMillis()
+                "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
             )
 
             // Update status only while the registered device record still exists.
