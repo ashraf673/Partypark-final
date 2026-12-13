@@ -986,6 +986,10 @@ class RoomActivity : AppCompatActivity() {
         val by = snapshot.child("by").getValue(String::class.java)
         lastBy = by
 
+        // The latest room state overrides any pending local resume after returning.
+        userPaused = !playing
+        pausedForReturn = false
+
         if (url != loadedUrl) {
             loadedUrl = url
             lastAppliedTs = actionTs
