@@ -11,9 +11,8 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import androidx.media.app.NotificationCompat.MediaStyle
 
-/** Holds playback after Home, with previous, pause, and next for the whole room. */
+/** Keeps the required, quiet foreground-service notification alive during background playback. */
 class PlaybackService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -55,37 +54,15 @@ class PlaybackService : Service() {
             channel.setSound(null, null)
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
-        val open = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, RoomActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val playIcon = if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-        val playLabel = if (playing) "Pause" else "Play"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(trackTitle.ifBlank { "Partypark" })
-            .setContentText(if (playing) "Playing" else "Paused")
+            .setContentText(if (playing) "Background playback active" else "Background playback paused")
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .addAction(android.R.drawable.ic_media_previous, "Previous", pending(ACTION_PREV))
-            .addAction(playIcon, playLabel, pending(ACTION_TOGGLE))
-            .addAction(android.R.drawable.ic_media_next, "Next", pending(ACTION_NEXT))
-            .setStyle(MediaStyle().setShowActionsInCompactView(0, 1, 2))
             .build()
-    }
-
-    private fun pending(action: String): PendingIntent {
-        val intent = Intent(this, PlaybackService::class.java).setAction(action)
-        return PendingIntent.getService(
-            this,
-            action.hashCode(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
     }
 
     companion object {
