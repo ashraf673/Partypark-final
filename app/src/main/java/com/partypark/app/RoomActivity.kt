@@ -950,8 +950,11 @@ class RoomActivity : AppCompatActivity() {
 
         clockListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
+                val incomingAt = longOf(snapshot, "at")
+                // Firebase callbacks can arrive after a newer local/remote clock update.
+                if (incomingAt <= 0L || incomingAt < clockAt) return
                 clockPosition = numberOf(snapshot, "position")
-                clockAt = longOf(snapshot, "at")
+                clockAt = incomingAt
             }
             override fun onCancelled(error: DatabaseError) {}
         }
@@ -2551,7 +2554,7 @@ class RoomActivity : AppCompatActivity() {
     private fun catchUpToRoom() {
         if (System.currentTimeMillis() < holdRoomClockUntil) return
         if (clockAt <= 0L || loadedUrl == null || userPaused) return
-        val elapsed = ((System.currentTimeMillis() - clockAt) / 1000.0).coerceAtLeast(0.0)
+        val elapsed = ((System.currentTimeMillis() - clockAt) / 1000.0).coerceIn(0.0, 60.0)
         val target = clockPosition + elapsed
         if (usingExo) {
             val local = (exoPlayer?.currentPosition ?: 0L) / 1000.0
