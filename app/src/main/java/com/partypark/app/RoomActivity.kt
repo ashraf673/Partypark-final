@@ -828,6 +828,16 @@ class RoomActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun reportRoomListenerError(error: DatabaseError) {
+        android.util.Log.w("PartyparkRoom", "Room listener cancelled: ${error.message}", error.toException())
+        if (isFinishing || isDestroyed) return
+        Toast.makeText(
+            this,
+            "Room connection error. Check room access and reconnect if needed.",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     private fun listenToRoom(code: String) {
         stopListening()
         listeningCode = code
@@ -850,7 +860,7 @@ class RoomActivity : AppCompatActivity() {
                 renderOverlay()
             }
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("messages").addChildEventListener(messageListener!!)
 
@@ -858,7 +868,7 @@ class RoomActivity : AppCompatActivity() {
             override fun onDataChange(snapshot: DataSnapshot) {
                 onPlayerSnapshot(snapshot)
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("player").addValueEventListener(playerListener!!)
 
@@ -874,7 +884,7 @@ class RoomActivity : AppCompatActivity() {
                     updateQueueText()
                 }
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("queue").addValueEventListener(queueListener!!)
 
@@ -889,7 +899,7 @@ class RoomActivity : AppCompatActivity() {
                     playHistory.addAll(remote)
                 }
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("history").addValueEventListener(historyListener!!)
 
@@ -912,7 +922,7 @@ class RoomActivity : AppCompatActivity() {
                 onlineCount.text = onlineMembers.size.toString()
                 if (::chatAdapter.isInitialized) chatAdapter.notifyDataSetChanged()
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("members").addValueEventListener(membersListener!!)
 
@@ -932,7 +942,7 @@ class RoomActivity : AppCompatActivity() {
                     publishMini(position, duration, mediaIsPlaying())
                 }
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).addValueEventListener(roomMetaListener!!)
 
@@ -944,7 +954,7 @@ class RoomActivity : AppCompatActivity() {
                     leaveRoom()
                 }
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("kicked").child(myDeviceId()).addValueEventListener(kickedListener!!)
 
@@ -956,7 +966,7 @@ class RoomActivity : AppCompatActivity() {
                 clockPosition = numberOf(snapshot, "position")
                 clockAt = incomingAt
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("clock").addValueEventListener(clockListener!!)
 
@@ -973,7 +983,7 @@ class RoomActivity : AppCompatActivity() {
                 }
                 refreshCaution()
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("buffering").addValueEventListener(bufferListener!!)
 
@@ -991,7 +1001,7 @@ class RoomActivity : AppCompatActivity() {
                 }
                 showTyping()
             }
-            override fun onCancelled(error: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) { reportRoomListenerError(error) }
         }
         db.child("rooms").child(code).child("typing").addValueEventListener(typingListener!!)
     }
