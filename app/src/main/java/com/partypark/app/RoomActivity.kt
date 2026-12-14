@@ -2239,7 +2239,7 @@ class RoomActivity : AppCompatActivity() {
         override fun run() {
             if (!userSeeking && loadedUrl != null) refreshProgress()
             considerSongPreload()
-            playerContainer.postDelayed(this, 500)
+            playerContainer.postDelayed(this, 1000)
         }
     }
 
