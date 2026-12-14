@@ -1648,6 +1648,21 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun startPreparedSong(next: String, ready: ExoPlayer) {
+        // Do not consume the queue or detach the current player until the playback
+        // service is available to take ownership of the prepared player.
+        val service = playbackService
+        if (service == null || !playbackBound) {
+            if (preloadPlayer === ready) {
+                preloadPlayer = null
+                ready.release()
+            }
+            songPreloadReady = false
+            songPreloadUrl = null
+            songPreloading = false
+            playNextFromQueue()
+            return
+        }
+
         val current = loadedUrl
         if (!current.isNullOrBlank()) playHistory.add(current)
         if (videoQueue.isNotEmpty() && videoQueue.first() == next) videoQueue.removeAt(0)
@@ -1658,7 +1673,6 @@ class RoomActivity : AppCompatActivity() {
         old?.removeListener(exoListener)
         ready.volume = 1f
         ready.addListener(exoListener)
-        val service = playbackService ?: return
         val serviceOld = service.replacePlayer(ready)
         exoPlayer = ready
         playerView?.player = ready
