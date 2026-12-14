@@ -168,6 +168,9 @@ class RoomActivity : AppCompatActivity() {
     private lateinit var queueText: TextView
     private lateinit var ytPlayCover: View
     private var youtubeMode = false
+    private var youtubePlaying = false
+    private var youtubePositionSeconds = 0.0
+    private var youtubeDurationSeconds = 0.0
     private var fullscreen = false
     private var controlsVisible = false
     private var userSeeking = false
@@ -624,6 +627,8 @@ class RoomActivity : AppCompatActivity() {
         if (loadedUrl.isNullOrBlank()) return false
         return if (usingExo) {
             exoPlayer?.playWhenReady == true && exoPlayer?.playbackState != Player.STATE_IDLE
+        } else if (youtubeMode) {
+            youtubePlaying
         } else {
             playPauseBtn.text == "Pause"
         }
@@ -665,7 +670,7 @@ class RoomActivity : AppCompatActivity() {
 
     private fun refreshNotification() {
         if (!inBackground || !backgroundPlay || !bgEnabled()) return
-        val playing = if (usingExo) exoPlayer?.playWhenReady == true else playPauseBtn.text == "Pause"
+        val playing = mediaIsPlaying()
         PlaybackService.start(this, displayTitle(), playing)
     }
 
@@ -1063,7 +1068,7 @@ class RoomActivity : AppCompatActivity() {
         if (emergencyMode) return
         if (System.currentTimeMillis() < holdRoomClockUntil) return
         if (currentRoomCode == null || loadedUrl == null || localBuffering || !sawPlayback) return
-        val playing = if (usingExo) exoPlayer?.isPlaying == true else playPauseBtn.text == "Pause"
+        val playing = if (usingExo) exoPlayer?.isPlaying == true else if (youtubeMode) youtubePlaying else playPauseBtn.text == "Pause"
         if (!playing) return
         if (usingExo) {
             publishClock((exoPlayer?.currentPosition ?: 0L) / 1000.0)
@@ -1502,17 +1507,24 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun shouldPreloadNextSong(): Boolean {
-        val player = exoPlayer ?: return false
-        if (!usingExo || localBuffering || !player.isPlaying) return false
-        if (player.playbackState != Player.STATE_READY) return false
-        val duration = player.duration
-        if (duration <= 0L || duration == C.TIME_UNSET) return false
-        val remainingMs = (duration - player.currentPosition).coerceAtLeast(0L)
-        return remainingMs <= SONG_PRELOAD_LEAD_MS
+        if (localBuffering) return false
+        if (usingExo) {
+            val player = exoPlayer ?: return false
+            if (!player.isPlaying || player.playbackState != Player.STATE_READY) return false
+            val duration = player.duration
+            if (duration <= 0L || duration == C.TIME_UNSET) return false
+            val remainingMs = (duration - player.currentPosition).coerceAtLeast(0L)
+            return remainingMs <= SONG_PRELOAD_LEAD_MS
+        }
+        if (youtubeMode && youtubePlaying && youtubeDurationSeconds > 0.0) {
+            val remainingMs = ((youtubeDurationSeconds - youtubePositionSeconds).coerceAtLeast(0.0) * 1000.0).toLong()
+            return remainingMs <= SONG_PRELOAD_LEAD_MS
+        }
+        return false
     }
 
     private fun considerSongPreload() {
-        if (!songModeEnabled() || !usingExo || extractorBusyForPlayback) {
+        if (!songModeEnabled() || (!usingExo && !youtubeMode) || extractorBusyForPlayback) {
             if (songPreloading || preloadPlayer != null) cancelSongPreload(stopExtractor = !extractorBusyForPlayback)
             return
         }
@@ -1782,7 +1794,7 @@ class RoomActivity : AppCompatActivity() {
         val url = loadedUrl ?: return
         val id = youtubeId(url) ?: return
         val pos = if (usingExo) (exoPlayer?.currentPosition ?: 0L) / 1000.0 else 0.0
-        val playing = if (usingExo) exoPlayer?.playWhenReady == true else playPauseBtn.text == "Pause"
+        val playing = if (usingExo) exoPlayer?.playWhenReady == true else if (youtubeMode) youtubePlaying else playPauseBtn.text == "Pause"
         playYoutube(id, pos, playing)
     }
 
@@ -2040,14 +2052,18 @@ class RoomActivity : AppCompatActivity() {
                 }
                 function onPlayerStateChange(e) {
                   cover(e.data !== 1);
-                  if (Date.now() < window.suppressUntil || !player || !player.getCurrentTime) return;
+                  if (!player || !player.getCurrentTime) return;
+                  try { Android.onPlayback(player.getCurrentTime(), e.data === YT.PlayerState.PLAYING); } catch (err) {}
+                  if (Date.now() < window.suppressUntil) return;
                   if (e.data === YT.PlayerState.PLAYING) Android.onBuffer(false);
                   else if (e.data === YT.PlayerState.BUFFERING) Android.onBuffer(true);
                   if (e.data === YT.PlayerState.ENDED) Android.onEnded();
                 }
                 setInterval(function() {
                   if (!player || !player.getPlayerState) return;
-                  Android.onBuffer(player.getPlayerState() === YT.PlayerState.BUFFERING);
+                  var state = player.getPlayerState();
+                  Android.onBuffer(state === YT.PlayerState.BUFFERING);
+                  try { Android.onPlayback(player.getCurrentTime(), state === YT.PlayerState.PLAYING); } catch (err) {}
                 }, 1000);
               </script>
             </body>
@@ -2221,7 +2237,10 @@ class RoomActivity : AppCompatActivity() {
             val parts = raw?.trim()?.trim('"')?.split(',') ?: return@evaluateJavascript
             val pos = parts.getOrNull(0)?.toDoubleOrNull() ?: return@evaluateJavascript
             val dur = parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0
-            bindTimes((pos * 1000).toLong(), (dur * 1000).toLong(), parts.getOrNull(2) == "1")
+            youtubePositionSeconds = pos
+            youtubeDurationSeconds = dur
+            youtubePlaying = parts.getOrNull(2) == "1"
+            bindTimes((pos * 1000).toLong(), (dur * 1000).toLong(), youtubePlaying)
         }
     }
 
@@ -2303,7 +2322,7 @@ class RoomActivity : AppCompatActivity() {
             flash(notice)
             playPauseBtn.text = if (playingNow) "Play" else "Pause"
         } else if (youtubeMode) {
-            val willPause = playPauseBtn.text == "Pause"
+            val willPause = youtubePlaying
             userPaused = willPause
             if (!willPause) sawPlayback = true
             playerWebView.evaluateJavascript(
@@ -2697,7 +2716,10 @@ class RoomActivity : AppCompatActivity() {
         fun onPlayback(position: Double, playing: Boolean) {
             runOnUiThread {
                 if (!youtubeMode) return@runOnUiThread
+                youtubePositionSeconds = position.coerceAtLeast(0.0)
+                youtubePlaying = playing
                 ytPlayCover.visibility = if (playing) View.GONE else View.VISIBLE
+                if (::playPauseBtn.isInitialized) playPauseBtn.text = if (playing) "Pause" else "Play"
             }
         }
 
