@@ -2262,12 +2262,19 @@ class RoomActivity : AppCompatActivity() {
     private val progressTick = object : Runnable {
         override fun run() {
             val hasMedia = !loadedUrl.isNullOrBlank()
+            val songMode = hasMedia && songModeEnabled()
             if (hasMedia) {
-                if (!userSeeking) refreshProgress()
-                considerSongPreload()
+                // Progress UI is not visible while the Activity is backgrounded.
+                // Keep the one-second check only when Song Mode needs timely preloading.
+                if (!inBackground && !userSeeking) refreshProgress()
+                if (songMode) considerSongPreload()
             }
-            // The lobby and empty player do not need a rapid progress/preload poll.
-            playerContainer.postDelayed(this, if (hasMedia) 1000 else 3000)
+            val delayMs = when {
+                songMode -> 1000L
+                hasMedia -> 3000L
+                else -> 5000L
+            }
+            playerContainer.postDelayed(this, delayMs)
         }
     }
 
