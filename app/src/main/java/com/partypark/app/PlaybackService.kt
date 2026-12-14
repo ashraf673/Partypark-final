@@ -97,12 +97,17 @@ class PlaybackService : Service() {
 
     private fun notification(): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Use a new channel ID so devices that already created the old LOW channel
+            // receive the hidden channel settings instead of retaining the old visibility.
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Watch Together playback",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            channel.setSound(null, null)
+                "Background audio",
+                NotificationManager.IMPORTANCE_NONE
+            ).apply {
+                setSound(null, null)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
+            }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -112,7 +117,7 @@ class PlaybackService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
     }
 
@@ -124,7 +129,9 @@ class PlaybackService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "partypark_playback"
+        // New ID is intentional: Android does not let apps change an existing channel's
+        // importance after creation.
+        private const val CHANNEL_ID = "partypark_background_audio_hidden"
         private const val NOTIFICATION_ID = 2
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_PLAYING = "playing"
