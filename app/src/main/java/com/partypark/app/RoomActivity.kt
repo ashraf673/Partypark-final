@@ -406,6 +406,9 @@ class RoomActivity : AppCompatActivity() {
         backgroundPlay = false
         usingExo = false
         youtubeMode = false
+        youtubePlaying = false
+        youtubePositionSeconds = 0.0
+        youtubeDurationSeconds = 0.0
         loadedUrl = null
         if (::playerWebView.isInitialized) {
             playerWebView.keepPlayingInBackground = false
@@ -1965,6 +1968,9 @@ class RoomActivity : AppCompatActivity() {
 
     private fun playYoutube(id: String, startSec: Double, playing: Boolean) {
         pendingYoutubeId = id
+        youtubePlaying = false
+        youtubePositionSeconds = startSec.coerceAtLeast(0.0)
+        youtubeDurationSeconds = 0.0
         youtubeMode = false
         usingExo = true
         cancelSongPreload(stopExtractor = false)
@@ -1990,6 +1996,9 @@ class RoomActivity : AppCompatActivity() {
 
     private fun playYoutubeEmbed(id: String, startSec: Double, playing: Boolean) {
         pendingYoutubeId = null
+        youtubePlaying = false
+        youtubePositionSeconds = startSec.coerceAtLeast(0.0)
+        youtubeDurationSeconds = 0.0
         showWeb()
         youtubeMode = true
         playerPlaceholder.visibility = View.GONE
@@ -2073,6 +2082,9 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun playEmbed(embedUrl: String) {
+        youtubePlaying = false
+        youtubePositionSeconds = 0.0
+        youtubeDurationSeconds = 0.0
         showWeb()
         youtubeMode = false
         val safe = embedUrl.replace("\"", "")
