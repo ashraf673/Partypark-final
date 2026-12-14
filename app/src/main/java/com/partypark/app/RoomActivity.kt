@@ -2730,7 +2730,9 @@ class RoomActivity : AppCompatActivity() {
                 if (!youtubeMode) return@runOnUiThread
                 youtubePositionSeconds = position.coerceAtLeast(0.0)
                 youtubePlaying = playing
-                ytPlayCover.visibility = if (playing) View.GONE else View.VISIBLE
+                // The WebView's YouTube overlay already handles the paused-state cover.
+                // Keep the separate Android overlay hidden to avoid drawing a second black circle.
+                ytPlayCover.visibility = View.GONE
                 if (::playPauseBtn.isInitialized) playPauseBtn.text = if (playing) "Pause" else "Play"
             }
         }
