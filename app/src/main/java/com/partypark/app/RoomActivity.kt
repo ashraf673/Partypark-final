@@ -1154,18 +1154,24 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun seekYoutube(deltaSec: Double) {
-        val ahead = if (deltaSec < 0) "false" else "true"
+        // Keep the current playback state across both forward and backward seeks.
+        // YouTube's allowSeekAhead=false can leave a backward seek stalled.
+        val resumeAfterSeek = youtubePlaying
         val js = "(function(){if(!window.player||!player.getCurrentTime)return '';" +
             "var t=Math.max(0,player.getCurrentTime()+(" + deltaSec + "));" +
-            "window.suppressUntil=Date.now()+3000;player.seekTo(t," + ahead + ");return ''+t;})()"
+            "window.suppressUntil=Date.now()+3000;" +
+            "player.seekTo(t,true);" +
+            (if (resumeAfterSeek) "player.playVideo();" else "") +
+            "return ''+t;})()"
         holdRoomClockUntil = System.currentTimeMillis() + 3000
         playerWebView.evaluateJavascript(js) { raw ->
             val t = raw?.trim()?.trim('"')?.toDoubleOrNull() ?: return@evaluateJavascript
+            youtubePositionSeconds = t
             clockPosition = t
             clockAt = System.currentTimeMillis()
             publishClock(t)
             val notice = if (deltaSec > 0) "+10 by ${myName()}" else "-10 by ${myName()}"
-            pushState(t, youtubePlaying, notice)
+            pushState(t, resumeAfterSeek, notice)
             flash(notice)
         }
     }
@@ -2023,7 +2029,7 @@ class RoomActivity : AppCompatActivity() {
                 html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}
                 #wrap{position:relative;width:100%;height:100%;background:#000}
                 #player{width:100%;height:100%}
-                #cover{position:absolute;left:50%;top:46%;width:92px;height:92px;margin-left:-46px;background:#000;border-radius:46px;z-index:5;pointer-events:none}
+                #cover{display:none!important}
               </style>
             </head>
             <body>
