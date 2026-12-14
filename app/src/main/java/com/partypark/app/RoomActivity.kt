@@ -2237,9 +2237,13 @@ class RoomActivity : AppCompatActivity() {
 
     private val progressTick = object : Runnable {
         override fun run() {
-            if (!userSeeking && loadedUrl != null) refreshProgress()
-            considerSongPreload()
-            playerContainer.postDelayed(this, 1000)
+            val hasMedia = !loadedUrl.isNullOrBlank()
+            if (hasMedia) {
+                if (!userSeeking) refreshProgress()
+                considerSongPreload()
+            }
+            // The lobby and empty player do not need a rapid progress/preload poll.
+            playerContainer.postDelayed(this, if (hasMedia) 1000 else 3000)
         }
     }
 
