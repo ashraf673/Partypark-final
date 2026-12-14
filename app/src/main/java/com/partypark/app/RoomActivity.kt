@@ -1007,6 +1007,10 @@ class RoomActivity : AppCompatActivity() {
         val by = snapshot.child("by").getValue(String::class.java)
         lastBy = by
 
+        // Ignore stale room commands even when local playback has drifted.
+        // A seek/play/pause from an older action must never override a newer action.
+        if (url == loadedUrl && by != myDeviceId() && actionTs > 0L && actionTs <= lastAppliedTs) return
+
         // The latest room state overrides any pending local resume after returning.
         userPaused = !playing
         pausedForReturn = false
@@ -1031,9 +1035,6 @@ class RoomActivity : AppCompatActivity() {
         } else 0.0
         val elapsed = rawElapsed.coerceIn(0.0, 4.0)
         val target = position + elapsed
-        val local = if (usingExo) (exoPlayer?.currentPosition ?: 0L) / 1000.0 else Double.NaN
-        val jumped = local.isNaN() || kotlin.math.abs(local - target) > 2.0
-        if (actionTs <= lastAppliedTs && !jumped) return
         lastAppliedTs = actionTs.coerceAtLeast(lastAppliedTs)
         considerRemote(target, playing)
     }
@@ -1161,7 +1162,7 @@ class RoomActivity : AppCompatActivity() {
             clockAt = System.currentTimeMillis()
             publishClock(t)
             val notice = if (deltaSec > 0) "+10 by ${myName()}" else "-10 by ${myName()}"
-            pushState(t, true, notice)
+            pushState(t, youtubePlaying, notice)
             flash(notice)
         }
     }
@@ -2218,7 +2219,7 @@ class RoomActivity : AppCompatActivity() {
                 } else if (youtubeMode) {
                     val js = "if(window.player&&player.seekTo){window.suppressUntil=Date.now()+1800;player.seekTo($sec,true);}"
                     playerWebView.evaluateJavascript(js, null)
-                    pushState(sec, playPauseBtn.text != "Play")
+                    pushState(sec, youtubePlaying)
                 }
                 scheduleHideControls()
             }
@@ -2550,11 +2551,11 @@ class RoomActivity : AppCompatActivity() {
     private fun catchUpToRoom() {
         if (System.currentTimeMillis() < holdRoomClockUntil) return
         if (clockAt <= 0L || loadedUrl == null || userPaused) return
-        val elapsed = ((System.currentTimeMillis() - clockAt) / 1000.0).coerceIn(0.0, 8.0)
+        val elapsed = ((System.currentTimeMillis() - clockAt) / 1000.0).coerceAtLeast(0.0)
         val target = clockPosition + elapsed
         if (usingExo) {
             val local = (exoPlayer?.currentPosition ?: 0L) / 1000.0
-            if (target > local + 3) {
+            if (kotlin.math.abs(target - local) > 3.0) {
                 applyingRemote = true
                 exoPlayer?.seekTo((target * 1000).toLong())
                 exoPlayer?.playWhenReady = true
@@ -2567,7 +2568,7 @@ class RoomActivity : AppCompatActivity() {
             "(function(){if(!window.player||!player.getCurrentTime)return '';return ''+player.getCurrentTime();})()"
         ) { raw ->
             val now = raw?.trim()?.trim('"')?.toDoubleOrNull() ?: return@evaluateJavascript
-            if (target <= now + 3) return@evaluateJavascript
+            if (kotlin.math.abs(target - now) <= 3.0) return@evaluateJavascript
             applyingRemote = true
             val js = "if(window.player&&player.seekTo){window.suppressUntil=Date.now()+1800;player.seekTo($target,true);player.playVideo();}"
             playerWebView.evaluateJavascript(js, null)
