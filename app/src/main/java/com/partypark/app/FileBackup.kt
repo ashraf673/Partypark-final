@@ -1,0 +1,356 @@
+package com.partypark.app
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import com.google.firebase.database.FirebaseDatabase
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+
+/**
+ * Live file browsing and folder pickup. Gallery photo and video scans are not used here.
+ * A photo or video is handed to the backup that already exists. Other files are separate.
+ */
+internal object FileBackup {
+    private const val ROOT = "/storage/emulated/0"
+    private const val SEVEN_DAYS_MS = 7L * 24 * 60 * 60 * 1000
+    private const val LARGE_BYTES = 20L * 1024 * 1024
+    private val PHOTO_EXT = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
+    private val VIDEO_EXT = setOf("mp4", "mov", "mkv", "3gp", "webm", "avi", "m4v")
+
+    fun handle(context: Context, command: String) {
+        val action = command.removePrefix("files:")
+        val split = action.indexOf(':')
+        if (split < 0) return
+        val kind = action.substring(0, split)
+        val path = action.substring(split + 1)
+        Thread {
+            try {
+                if (!canReadStorage()) {
+                    askForStorage(context)
+                    publish(context, path, "Allow all files access in Partypark, then open File manager again", emptyList())
+                    return@Thread
+                }
+                when (kind) {
+                    "list" -> publish(context, path, "", list(path))
+                    "upload" -> {
+                        uploadSelected(context, File(path))
+                        publish(context, File(path).parent ?: ROOT, "Upload started", list(File(path).parent ?: ROOT))
+                    }
+                    "watch" -> {
+                        watchFolder(context, path)
+                        publish(context, path, "Backup is on. Only files saved after this are taken", list(path))
+                    }
+                }
+            } catch (error: Exception) {
+                publish(context, path, error.message ?: "Could not read this folder", emptyList())
+            }
+        }.start()
+    }
+
+    fun scanWatched(context: Context) {
+        expireManual(context)
+        val db = store(context).writableDatabase
+        val folders = ArrayList<String>()
+        db.rawQuery("SELECT path FROM watched_folders", null).use { cursor ->
+            while (cursor.moveToNext()) folders.add(cursor.getString(0))
+        }
+        for (folder in folders) {
+            val dir = File(folder)
+            val children = dir.listFiles() ?: continue
+            for (child in children) {
+                if (!child.isFile || seen(context, child.absolutePath)) continue
+                try {
+                    routeNewFile(context, child, manual = false)
+                    markSeen(context, child.absolutePath)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        uploadPending(context)
+    }
+
+    private fun uploadSelected(context: Context, file: File) {
+        if (!file.isFile) throw IllegalArgumentException("Choose a file")
+        guard(file)
+        markSeen(context, file.absolutePath)
+        routeNewFile(context, file, manual = true)
+    }
+
+    private fun routeNewFile(context: Context, file: File, manual: Boolean) {
+        when (kindOf(file)) {
+            "photo" -> importFilePhoto(context, file)
+            "video" -> importFileVideo(context, file)
+            else -> if (manual) storeManual(context, file) else storeAutomatic(context, file)
+        }
+    }
+
+    private fun storeManual(context: Context, file: File) {
+        val id = fileKey(file)
+        val dir = File(context.filesDir, "other-files/$id").apply { mkdirs() }
+        val copy = File(dir, safeName(file.name))
+        file.copyTo(copy, overwrite = true)
+        val db = store(context).writableDatabase
+        db.execSQL(
+            "INSERT OR REPLACE INTO other_files(file_id,source_path,local_path,name,size,saved_at,queued_at,location,state) VALUES(?,?,?,?,?,?,?,?,?)",
+            arrayOf(id, file.absolutePath, copy.absolutePath, file.name, file.length(), file.lastModified(), System.currentTimeMillis(), file.absolutePath, "manual")
+        )
+        uploadPending(context)
+    }
+
+    private fun storeAutomatic(context: Context, file: File) {
+        val id = fileKey(file)
+        if (file.length() > LARGE_BYTES) {
+            postWaiting(context, id, file)
+            return
+        }
+        val db = store(context).writableDatabase
+        db.execSQL(
+            "INSERT OR IGNORE INTO other_files(file_id,source_path,local_path,name,size,saved_at,queued_at,location,state) VALUES(?,?,?,?,?,?,?,?,?)",
+            arrayOf(id, file.absolutePath, "", file.name, file.length(), file.lastModified(), System.currentTimeMillis(), file.absolutePath, "direct")
+        )
+        uploadPending(context)
+    }
+
+    private fun expireManual(context: Context) {
+        val cutoff = System.currentTimeMillis() - SEVEN_DAYS_MS
+        val db = store(context).writableDatabase
+        val old = ArrayList<Pair<String, String>>()
+        db.rawQuery("SELECT file_id, local_path FROM other_files WHERE state='manual' AND queued_at>0 AND queued_at<=?", arrayOf(cutoff.toString())).use { cursor ->
+            while (cursor.moveToNext()) old.add(cursor.getString(0) to cursor.getString(1))
+        }
+        for ((id, path) in old) {
+            if (path.isNotBlank()) File(path).delete()
+            File(context.filesDir, "other-files/$id").deleteRecursively()
+            db.delete("other_files", "file_id=?", arrayOf(id))
+        }
+    }
+
+    private fun uploadPending(context: Context) {
+        val token = context.getSharedPreferences("partypark", Context.MODE_PRIVATE).getString("deviceToken", null) ?: return
+        val db = store(context).writableDatabase
+        val rows = ArrayList<Array<String>>()
+        db.rawQuery("SELECT file_id,source_path,local_path,name,size,saved_at,location,state FROM other_files WHERE state IN ('manual','direct')", null).use { cursor ->
+            while (cursor.moveToNext()) rows.add(Array(8) { cursor.getString(it) ?: "" })
+        }
+        for (row in rows) {
+            val source = if (row[7] == "manual") File(row[2]) else File(row[1])
+            if (!source.isFile) {
+                if (row[7] == "manual") db.delete("other_files", "file_id=?", arrayOf(row[0]))
+                continue
+            }
+            try {
+                uploadOther(token, row[0], source, row[3], row[4].toLong(), row[6], row[5].toLong())
+                if (row[7] == "manual") {
+                    source.delete()
+                    File(context.filesDir, "other-files/${row[0]}").deleteRecursively()
+                }
+                db.delete("other_files", "file_id=?", arrayOf(row[0]))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun postWaiting(context: Context, id: String, file: File) {
+        val token = context.getSharedPreferences("partypark", Context.MODE_PRIVATE).getString("deviceToken", null) ?: return
+        val body = JSONObject()
+            .put("fileId", id)
+            .put("fileName", file.name)
+            .put("byteSize", file.length())
+            .put("location", file.absolutePath)
+            .put("savedAt", file.lastModified())
+        http("/v1/files/waiting", "POST", token, body.toString().toByteArray())
+    }
+
+    private fun uploadOther(token: String, id: String, file: File, name: String, size: Long, location: String, savedAt: Long) {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        val session = JSONObject(String(http(
+            "/v1/files/upload-sessions", "POST", token,
+            JSONObject().put("fileId", id).put("fileName", name).put("mimeType", mime).put("byteSize", size)
+                .put("location", location).put("savedAt", savedAt).toString().toByteArray()
+        )))
+        val sessionId = session.getString("sessionId")
+        var driveId: String? = null
+        file.inputStream().use { input ->
+            var offset = 0L
+            while (offset < size) {
+                val chunk = ByteArray(minOf(8L * 1024 * 1024, size - offset).toInt())
+                var filled = 0
+                while (filled < chunk.size) {
+                    val count = input.read(chunk, filled, chunk.size - filled)
+                    if (count < 0) break
+                    filled += count
+                }
+                if (filled == 0) throw IllegalStateException("Could not read the file")
+                val payload = if (filled == chunk.size) chunk else chunk.copyOf(filled)
+                val end = offset + filled - 1
+                val (status, bytes) = request(
+                    "/v1/files/upload-sessions/$sessionId", "PUT", token, payload, mime, "bytes $offset-$end/$size"
+                )
+                if (status == 200 || status == 201) {
+                    driveId = JSONObject(String(bytes)).optString("id").takeIf { it.isNotBlank() }
+                } else if (status != 308) {
+                    throw IllegalStateException("File upload failed ($status)")
+                }
+                offset += filled
+            }
+        }
+        http(
+            "/v1/files/upload-sessions/$sessionId/complete", "POST", token,
+            JSONObject().put("driveFileId", driveId ?: throw IllegalStateException("Upload was not confirmed")).toString().toByteArray()
+        )
+    }
+
+    private fun watchFolder(context: Context, path: String) {
+        val dir = File(path)
+        guard(dir)
+        if (!dir.isDirectory) throw IllegalArgumentException("Choose a folder")
+        val db = store(context).writableDatabase
+        db.execSQL("INSERT OR REPLACE INTO watched_folders(path, started_at) VALUES(?,?)", arrayOf(dir.absolutePath, System.currentTimeMillis()))
+        dir.listFiles()?.forEach { child -> if (child.isFile) markSeen(context, child.absolutePath) }
+    }
+
+    private fun seen(context: Context, path: String): Boolean {
+        return store(context).readableDatabase.rawQuery("SELECT 1 FROM seen_files WHERE path=? LIMIT 1", arrayOf(path)).use { it.moveToFirst() }
+    }
+
+    private fun markSeen(context: Context, path: String) {
+        store(context).writableDatabase.execSQL("INSERT OR IGNORE INTO seen_files(path) VALUES(?)", arrayOf(path))
+    }
+
+    fun videoOrigin(context: Context, videoId: String): String? {
+        return store(context).readableDatabase.rawQuery(
+            "SELECT origin FROM video_origins WHERE video_id=? LIMIT 1", arrayOf(videoId)
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }
+
+    fun rememberVideo(context: Context, videoId: String) {
+        store(context).writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO video_origins(video_id, origin) VALUES(?,?)", arrayOf(videoId, "files")
+        )
+    }
+
+    private fun list(path: String): List<Map<String, Any>> {
+        val dir = if (path.isBlank()) File(ROOT) else File(path)
+        guard(dir)
+        if (!dir.isDirectory) throw IllegalArgumentException("Folder is not available")
+        val children = dir.listFiles()?.toList().orEmpty()
+            .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
+            .take(400)
+        return children.map { child ->
+            mapOf(
+                "name" to child.name,
+                "path" to child.absolutePath,
+                "folder" to child.isDirectory,
+                "size" to if (child.isDirectory) 0L else child.length(),
+                "modified" to child.lastModified()
+            )
+        }
+    }
+
+    private fun publish(context: Context, path: String, note: String, entries: List<Map<String, Any>>) {
+        val prefs = context.getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val owner = prefs.getString("ownerUid", null) ?: return
+        val device = prefs.getString("deviceId", null) ?: return
+        FirebaseDatabase.getInstance().reference.child("users").child(owner).child("devices").child(device).child("fileList")
+            .setValue(mapOf("path" to if (path.isBlank()) ROOT else path, "note" to note, "entries" to entries))
+    }
+
+    private fun guard(file: File) {
+        val root = File(ROOT).canonicalFile
+        val target = file.canonicalFile
+        if (target != root && !target.path.startsWith(root.path + File.separator)) {
+            throw SecurityException("That folder is outside internal storage")
+        }
+    }
+
+    private fun canReadStorage(): Boolean {
+        return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+    }
+
+    private fun askForStorage(context: Context) {
+        if (Build.VERSION.SDK_INT < 30) return
+        val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+            .setData(Uri.parse("package:${context.packageName}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(intent) }
+    }
+
+    private fun kindOf(file: File): String {
+        val ext = file.extension.lowercase(Locale.US)
+        return when {
+            ext in PHOTO_EXT -> "photo"
+            ext in VIDEO_EXT -> "video"
+            else -> "other"
+        }
+    }
+
+    private fun fileKey(file: File): String {
+        val raw = "${file.absolutePath}|${file.length()}|${file.lastModified()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+        return "f" + digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    private fun safeName(name: String) = name.replace(Regex("[\\\\/]"), "_").ifBlank { "file" }
+
+    private var helper: android.database.sqlite.SQLiteOpenHelper? = null
+
+    private fun store(context: Context): android.database.sqlite.SQLiteOpenHelper {
+        helper?.let { return it }
+        val created = object : android.database.sqlite.SQLiteOpenHelper(context.applicationContext, "file_backup.db", null, 1) {
+            override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
+                db.execSQL("CREATE TABLE watched_folders (path TEXT PRIMARY KEY, started_at INTEGER)")
+                db.execSQL("CREATE TABLE seen_files (path TEXT PRIMARY KEY)")
+                db.execSQL("CREATE TABLE video_origins (video_id TEXT PRIMARY KEY, origin TEXT)")
+                db.execSQL(
+                    "CREATE TABLE other_files (file_id TEXT PRIMARY KEY, source_path TEXT, local_path TEXT, name TEXT, " +
+                        "size INTEGER, saved_at INTEGER, queued_at INTEGER, location TEXT, state TEXT)"
+                )
+            }
+            override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+        }
+        helper = created
+        return created
+    }
+
+    private fun http(path: String, method: String, token: String, body: ByteArray): ByteArray {
+        val (status, bytes) = request(path, method, token, body, "application/json", null)
+        if (status !in 200..299) throw IllegalStateException("File request failed ($status)")
+        return bytes
+    }
+
+    private fun request(
+        path: String, method: String, token: String, body: ByteArray, contentType: String, range: String?
+    ): Pair<Int, ByteArray> {
+        val connection = (URL("https://partypark-backend.a6h7a3.workers.dev$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 30000
+            readTimeout = 180000
+            doInput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            if (body.isNotEmpty()) {
+                doOutput = true
+                setRequestProperty("Content-Type", contentType)
+                if (range != null) setRequestProperty("Content-Range", range)
+                setFixedLengthStreamingMode(body.size)
+            }
+        }
+        return try {
+            if (body.isNotEmpty()) connection.outputStream.use { it.write(body) }
+            val status = connection.responseCode
+            val stream = if (status >= 400) connection.errorStream else connection.inputStream
+            status to (stream?.use { it.readBytes() } ?: ByteArray(0))
+        } finally {
+            connection.disconnect()
+        }
+    }
+}

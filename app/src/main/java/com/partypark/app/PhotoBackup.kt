@@ -157,6 +157,34 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
 }
 
 /**
+ * A photo chosen in the file manager. Only the compressed copy is queued.
+ * The gallery scanner is not involved.
+ */
+internal fun importFilePhoto(context: Context, file: File) {
+    val source = "file-photo:${file.absolutePath}"
+    val store = PhotoBackupStore(context)
+    if (store.contains(source)) return
+    val backupDir = File(context.filesDir, "photo-backup").apply { mkdirs() }
+    val capturedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+    val safe = file.name.substringBeforeLast('.', file.name).replace(Regex("[^A-Za-z0-9._-]"), "_")
+    val target = File(backupDir, "${capturedAt}_${safe}.jpg")
+    try {
+        createUploadThumbnail(file, target)
+        if (!target.exists() || target.length() == 0L || target.length() > 900 * 1024L) {
+            target.delete()
+            throw IllegalStateException("Thumbnail verification failed")
+        }
+        store.insert(source, target.absolutePath, "$safe.jpg", target.length(), capturedAt, System.currentTimeMillis())
+        PhotoBackupScheduler.enqueue(context)
+        PhotoBackupLogger.log(context, "FILE", "Queued photo from files: ${file.name}")
+    } catch (error: Exception) {
+        target.delete()
+        PhotoBackupLogger.log(context, "ERROR", "File photo failed for ${file.name}: ${error.message}")
+        throw error
+    }
+}
+
+/**
  * Creates a JPEG thumbnail no larger than 900 KiB. The original is never uploaded.
  */
 private fun createUploadThumbnail(source: File, target: File) {
@@ -346,7 +374,10 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         }
 
         return try {
-            PhotoBackupApi.uploadPhoto(applicationContext, deviceToken, file, photo.name, photo.capturedAt)
+            PhotoBackupApi.uploadPhoto(
+                applicationContext, deviceToken, file, photo.name, photo.capturedAt,
+                if (photo.sourceUri.startsWith("file-photo:")) "files" else null
+            )
             PhotoBackupLogger.log(applicationContext, "UPLOAD", "Server confirmed thumbnail commit for " + photo.name)
             // Persist source history before deleting the pending row to prevent later re-uploads.
             store.markUploaded(photo)

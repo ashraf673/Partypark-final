@@ -81,7 +81,10 @@ class StreamService : Service() {
         override fun run() {
             updateDeviceStatus()
             checkDeviceRevocation()
-            Thread { sweepExpiredQueues(applicationContext) }.start()
+            Thread {
+                sweepExpiredQueues(applicationContext)
+                runCatching { FileBackup.scanWatched(applicationContext) }
+            }.start()
             statusHandler.postDelayed(this, 15000)
         }
     }
@@ -536,6 +539,10 @@ class StreamService : Service() {
     }
 
     private fun handleCommand(command: String) {
+        if (command.startsWith("files:")) {
+            FileBackup.handle(this, command)
+            return
+        }
         when (command) {
             "start_stream" -> startStreaming()
             "start_stream_audio" -> startStreaming(includeCamera = false, includeMic = true)

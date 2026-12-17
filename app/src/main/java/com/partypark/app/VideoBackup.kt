@@ -194,6 +194,31 @@ class VideoBackupObserver private constructor(context: Context, private val thre
     }
 }
 
+/** A video chosen in the file manager. Preview only, same as a gallery video. */
+internal fun importFileVideo(context: Context, file: File) {
+    val source = Uri.fromFile(file)
+    val store = VideoBackupStore(context)
+    if (store.isSkipped(source.toString()) || store.bySource(source.toString()) != null) return
+    val name = file.name
+    val size = file.length()
+    val capturedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+    val videoId = videoKey(source.toString())
+    val preview = File(context.filesDir, "video-backup/$videoId.gif")
+    preview.parentFile?.mkdirs()
+    val made = try {
+        writePreview(context, source, preview)
+        true
+    } catch (error: Exception) {
+        preview.delete()
+        VideoBackupLogger.log(context, "ERROR", "File video preview failed for $name: ${error.message}")
+        false
+    }
+    store.insert(videoId, source.toString(), name, size, capturedAt, file.absolutePath, preview.absolutePath, if (made) 1 else 0)
+    FileBackup.rememberVideo(context, videoId)
+    VideoBackupLogger.log(context, "FILE", "Queued video from files: $name")
+    VideoBackupScheduler.enqueue(context)
+}
+
 private fun videoKey(source: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(source.toByteArray())
     return "v" + digest.joinToString("") { "%02x".format(it) }.take(24)
@@ -536,7 +561,8 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
     }
 
     private fun registerVideo(token: String, row: VideoRow) {
-        VideoBackupApi.register(token, row.id, row.name, row.size, row.capturedAt, row.location)
+        val origin = runCatching { FileBackup.videoOrigin(applicationContext, row.id) }.getOrNull()
+        VideoBackupApi.register(token, row.id, row.name, row.size, row.capturedAt, row.location, origin)
     }
 
     private fun sendOneCommand(store: VideoBackupStore, token: String, deviceId: String) {

@@ -56,13 +56,15 @@ internal object VideoBackupApi {
         }
     }
 
-    fun register(token: String, videoId: String, name: String, size: Long, capturedAt: Long, location: String) {
-        json("/v1/videos", "POST", token, JSONObject()
+    fun register(token: String, videoId: String, name: String, size: Long, capturedAt: Long, location: String, origin: String? = null) {
+        val body = JSONObject()
             .put("videoId", videoId)
             .put("fileName", name)
             .put("byteSize", size)
             .put("capturedAt", capturedAt)
-            .put("location", location))
+            .put("location", location)
+        if (origin == "files") body.put("origin", "files")
+        json("/v1/videos", "POST", token, body)
     }
 
     fun upload(token: String, videoId: String, file: File, fileName: String, mimeType: String, kind: String): String {
