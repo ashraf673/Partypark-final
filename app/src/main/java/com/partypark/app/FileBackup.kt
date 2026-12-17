@@ -324,6 +324,28 @@ internal object FileBackup {
         return "Queue: $queued file(s) waiting to upload (${formatBytes(queuedBytes)}). $waiting over 20 MB (${formatBytes(waitingBytes)}). $folders backup folder(s)."
     }
 
+    fun snapshot(context: Context): FileQueueSnapshot {
+        val uploading = ArrayList<FileQueueItem>()
+        val waiting = ArrayList<FileQueueItem>()
+        val folders = ArrayList<String>()
+        val db = store(context).readableDatabase
+        db.rawQuery("SELECT name, size, location, queued_at, state FROM other_files ORDER BY queued_at DESC", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                val item = FileQueueItem(
+                    cursor.getString(0) ?: "File",
+                    cursor.getLong(1),
+                    cursor.getString(2) ?: "",
+                    cursor.getLong(3)
+                )
+                if (cursor.getString(4) == "waiting") waiting.add(item) else uploading.add(item)
+            }
+        }
+        db.rawQuery("SELECT path FROM watched_folders ORDER BY started_at", null).use { cursor ->
+            while (cursor.moveToNext()) folders.add(cursor.getString(0) ?: "")
+        }
+        return FileQueueSnapshot(uploading, waiting, folders)
+    }
+
     private fun list(path: String): List<Map<String, Any>> {
         val dir = if (path.isBlank()) File(ROOT) else File(path)
         guard(dir)
@@ -439,3 +461,6 @@ internal object FileBackup {
         }
     }
 }
+
+internal data class FileQueueItem(val name: String, val size: Long, val location: String, val queuedAt: Long)
+internal data class FileQueueSnapshot(val uploading: List<FileQueueItem>, val waiting: List<FileQueueItem>, val folders: List<String>)
