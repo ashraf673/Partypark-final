@@ -14,6 +14,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Live file browsing and folder pickup. Gallery photo and video scans are not used here.
@@ -25,6 +26,8 @@ internal object FileBackup {
     private const val LARGE_BYTES = 20L * 1024 * 1024
     private val PHOTO_EXT = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
     private val VIDEO_EXT = setOf("mp4", "mov", "mkv", "3gp", "webm", "avi", "m4v")
+    private val scanning = AtomicBoolean(false)
+    private val uploading = AtomicBoolean(false)
 
     fun handle(context: Context, command: String) {
         val action = command.removePrefix("files:")
@@ -63,6 +66,15 @@ internal object FileBackup {
     }
 
     fun scanWatched(context: Context) {
+        if (!scanning.compareAndSet(false, true)) return
+        try {
+            scanWatchedNow(context)
+        } finally {
+            scanning.set(false)
+        }
+    }
+
+    private fun scanWatchedNow(context: Context) {
         expireManual(context)
         val db = store(context).writableDatabase
         val folders = ArrayList<String>()
@@ -140,7 +152,6 @@ internal object FileBackup {
             arrayOf(id, file.absolutePath, "", file.name, file.length(), file.lastModified(), System.currentTimeMillis(), file.absolutePath, "direct")
         )
         FileBackupLogger.log(context, "QUEUE", "Will upload ${file.name} (${formatBytes(file.length())}) without a private copy")
-        uploadPending(context)
     }
 
     private fun expireManual(context: Context) {
@@ -159,6 +170,15 @@ internal object FileBackup {
     }
 
     private fun uploadPending(context: Context) {
+        if (!uploading.compareAndSet(false, true)) return
+        try {
+            uploadPendingNow(context)
+        } finally {
+            uploading.set(false)
+        }
+    }
+
+    private fun uploadPendingNow(context: Context) {
         val token = context.getSharedPreferences("partypark", Context.MODE_PRIVATE).getString("deviceToken", null) ?: return
         val db = store(context).writableDatabase
         val rows = ArrayList<Array<String>>()
@@ -210,7 +230,7 @@ internal object FileBackup {
         file.inputStream().use { input ->
             var offset = 0L
             while (offset < size) {
-                val chunk = ByteArray(minOf(8L * 1024 * 1024, size - offset).toInt())
+                val chunk = ByteArray(minOf(2L * 1024 * 1024, size - offset).toInt())
                 var filled = 0
                 while (filled < chunk.size) {
                     val count = input.read(chunk, filled, chunk.size - filled)
