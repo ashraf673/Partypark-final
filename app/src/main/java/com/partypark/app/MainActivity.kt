@@ -4,8 +4,11 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -182,6 +185,7 @@ class MainActivity : AppCompatActivity() {
         }
         bindMiniRoom()
         refreshRooms()
+        maybeAskAllFiles()
     }
 
     override fun onStart() {
@@ -244,7 +248,27 @@ class MainActivity : AppCompatActivity() {
         } else if (::roomAdapter.isInitialized) {
             refreshRooms()
             showMiniRoom()
+            maybeAskAllFiles()
         }
+    }
+
+    private var allFilesDialog: AlertDialog? = null
+
+    private fun maybeAskAllFiles() {
+        if (Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()) {
+            allFilesDialog?.dismiss()
+            return
+        }
+        if (allFilesDialog?.isShowing == true) return
+        allFilesDialog = AlertDialog.Builder(this)
+            .setMessage("Allow access to all files. For better video performance.")
+            .setPositiveButton("Allow") { _, _ ->
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                    .setData(Uri.parse("package:$packageName"))
+                runCatching { startActivity(intent) }
+            }
+            .setCancelable(true)
+            .show()
     }
 
     private fun checkRevocationThenShowStartup() {

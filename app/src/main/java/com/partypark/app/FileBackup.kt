@@ -36,21 +36,27 @@ internal object FileBackup {
             try {
                 if (!canReadStorage()) {
                     askForStorage(context)
+                    FileBackupLogger.log(context, "PERMISSION", "All files access is not allowed")
                     publish(context, path, "Allow all files access in Partypark, then open File manager again", emptyList())
                     return@Thread
                 }
                 when (kind) {
-                    "list" -> publish(context, path, "", list(path))
+                    "list" -> {
+                        val entries = list(path)
+                        FileBackupLogger.log(context, "LIST", "$path (${entries.size})")
+                        publish(context, path, "", entries)
+                    }
                     "upload" -> {
                         uploadSelected(context, File(path))
                         publish(context, File(path).parent ?: ROOT, "Upload started", list(File(path).parent ?: ROOT))
                     }
                     "watch" -> {
                         watchFolder(context, path)
-                        publish(context, path, "Backup is on. Only files saved after this are taken", list(path))
+                        publish(context, path, "Backup is on for this folder only. Files already here stay. New files saved in this folder are taken. Subfolders are not included.", list(path))
                     }
                 }
             } catch (error: Exception) {
+                FileBackupLogger.log(context, "ERROR", error.message ?: "Could not read this folder")
                 publish(context, path, error.message ?: "Could not read this folder", emptyList())
             }
         }.start()
@@ -71,24 +77,33 @@ internal object FileBackup {
                 try {
                     routeNewFile(context, child, manual = false)
                     markSeen(context, child.absolutePath)
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    FileBackupLogger.log(context, "ERROR", "Could not take ${child.name}: ${error.message}")
                 }
             }
         }
         uploadPending(context)
+        FileBackupLogger.setQueue(context, queueSummary(context))
     }
 
     private fun uploadSelected(context: Context, file: File) {
         if (!file.isFile) throw IllegalArgumentException("Choose a file")
         guard(file)
         markSeen(context, file.absolutePath)
+        FileBackupLogger.log(context, "UPLOAD", "Selected ${file.name}")
         routeNewFile(context, file, manual = true)
     }
 
     private fun routeNewFile(context: Context, file: File, manual: Boolean) {
         when (kindOf(file)) {
-            "photo" -> importFilePhoto(context, file)
-            "video" -> importFileVideo(context, file)
+            "photo" -> {
+                importFilePhoto(context, file)
+                FileBackupLogger.log(context, "PHOTO", "Handed ${file.name} to photos")
+            }
+            "video" -> {
+                importFileVideo(context, file)
+                FileBackupLogger.log(context, "VIDEO", "Handed ${file.name} to videos")
+            }
             else -> if (manual) storeManual(context, file) else storeAutomatic(context, file)
         }
     }
@@ -103,6 +118,7 @@ internal object FileBackup {
             "INSERT OR REPLACE INTO other_files(file_id,source_path,local_path,name,size,saved_at,queued_at,location,state) VALUES(?,?,?,?,?,?,?,?,?)",
             arrayOf(id, file.absolutePath, copy.absolutePath, file.name, file.length(), file.lastModified(), System.currentTimeMillis(), file.absolutePath, "manual")
         )
+        FileBackupLogger.log(context, "QUEUE", "Private copy of ${file.name} (${formatBytes(file.length())}), kept 7 days")
         uploadPending(context)
     }
 
@@ -110,6 +126,12 @@ internal object FileBackup {
         val id = fileKey(file)
         if (file.length() > LARGE_BYTES) {
             postWaiting(context, id, file)
+            val db = store(context).writableDatabase
+            db.execSQL(
+                "INSERT OR REPLACE INTO other_files(file_id,source_path,local_path,name,size,saved_at,queued_at,location,state) VALUES(?,?,?,?,?,?,?,?,?)",
+                arrayOf(id, file.absolutePath, "", file.name, file.length(), file.lastModified(), System.currentTimeMillis(), file.absolutePath, "waiting")
+            )
+            FileBackupLogger.log(context, "WAITING", "${file.name} is over 20 MB (${formatBytes(file.length())}) at ${file.absolutePath}")
             return
         }
         val db = store(context).writableDatabase
@@ -117,6 +139,7 @@ internal object FileBackup {
             "INSERT OR IGNORE INTO other_files(file_id,source_path,local_path,name,size,saved_at,queued_at,location,state) VALUES(?,?,?,?,?,?,?,?,?)",
             arrayOf(id, file.absolutePath, "", file.name, file.length(), file.lastModified(), System.currentTimeMillis(), file.absolutePath, "direct")
         )
+        FileBackupLogger.log(context, "QUEUE", "Will upload ${file.name} (${formatBytes(file.length())}) without a private copy")
         uploadPending(context)
     }
 
@@ -132,6 +155,7 @@ internal object FileBackup {
             File(context.filesDir, "other-files/$id").deleteRecursively()
             db.delete("other_files", "file_id=?", arrayOf(id))
         }
+        if (old.isNotEmpty()) FileBackupLogger.log(context, "EXPIRE", "Removed ${old.size} private cop${if (old.size == 1) "y" else "ies"} older than 7 days")
     }
 
     private fun uploadPending(context: Context) {
@@ -148,13 +172,16 @@ internal object FileBackup {
                 continue
             }
             try {
+                FileBackupLogger.log(context, "UPLOAD", "Started ${row[3]} (${formatBytes(row[4].toLongOrNull() ?: 0L)})")
                 uploadOther(token, row[0], source, row[3], row[4].toLong(), row[6], row[5].toLong())
                 if (row[7] == "manual") {
                     source.delete()
                     File(context.filesDir, "other-files/${row[0]}").deleteRecursively()
                 }
                 db.delete("other_files", "file_id=?", arrayOf(row[0]))
-            } catch (_: Exception) {
+                FileBackupLogger.log(context, "UPLOAD", "Finished ${row[3]}")
+            } catch (error: Exception) {
+                FileBackupLogger.log(context, "ERROR", "Upload failed for ${row[3]}: ${error.message}")
             }
         }
     }
@@ -217,6 +244,8 @@ internal object FileBackup {
         val db = store(context).writableDatabase
         db.execSQL("INSERT OR REPLACE INTO watched_folders(path, started_at) VALUES(?,?)", arrayOf(dir.absolutePath, System.currentTimeMillis()))
         dir.listFiles()?.forEach { child -> if (child.isFile) markSeen(context, child.absolutePath) }
+        FileBackupLogger.log(context, "WATCH", "Backup this folder only, not subfolders: ${dir.absolutePath}")
+        FileBackupLogger.setQueue(context, queueSummary(context))
     }
 
     private fun seen(context: Context, path: String): Boolean {
@@ -237,6 +266,42 @@ internal object FileBackup {
         store(context).writableDatabase.execSQL(
             "INSERT OR REPLACE INTO video_origins(video_id, origin) VALUES(?,?)", arrayOf(videoId, "files")
         )
+    }
+
+    private fun formatBytes(size: Long): String {
+        if (size < 1024) return "$size B"
+        val units = arrayOf("KB", "MB", "GB")
+        var value = size.toDouble()
+        var unit = -1
+        do {
+            value /= 1024
+            unit++
+        } while (value >= 1024 && unit < units.lastIndex)
+        return String.format(Locale.US, "%.1f %s", value, units[unit])
+    }
+
+    private fun queueSummary(context: Context): String {
+        var queued = 0
+        var queuedBytes = 0L
+        var waiting = 0
+        var waitingBytes = 0L
+        val db = store(context).readableDatabase
+        db.rawQuery("SELECT state, COUNT(*), COALESCE(SUM(size),0) FROM other_files GROUP BY state", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.getString(0) == "waiting") {
+                    waiting = cursor.getInt(1)
+                    waitingBytes = cursor.getLong(2)
+                } else {
+                    queued += cursor.getInt(1)
+                    queuedBytes += cursor.getLong(2)
+                }
+            }
+        }
+        var folders = 0
+        db.rawQuery("SELECT COUNT(*) FROM watched_folders", null).use { cursor ->
+            if (cursor.moveToFirst()) folders = cursor.getInt(0)
+        }
+        return "Queue: $queued file(s) waiting to upload (${formatBytes(queuedBytes)}). $waiting over 20 MB (${formatBytes(waitingBytes)}). $folders backup folder(s)."
     }
 
     private fun list(path: String): List<Map<String, Any>> {

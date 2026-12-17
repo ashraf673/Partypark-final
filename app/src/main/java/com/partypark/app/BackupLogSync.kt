@@ -4,7 +4,7 @@ import android.content.Context
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
-/** Keeps the phone's photo and video logs identical to the copy Watchnow reads. */
+/** Keeps the phone's photo, video, and file logs identical to the copy Watchnow reads. */
 internal object BackupLogSync {
     private val executor = Executors.newSingleThreadExecutor()
     private val ticket = AtomicLong()
@@ -65,10 +65,17 @@ internal object BackupLogSync {
 
     private fun seenKey(kind: String) = "log_seen_$kind"
 
-    private fun raw(context: Context, kind: String): String =
-        if (kind == "video") VideoBackupLogger.raw(context) else PhotoBackupLogger.raw(context)
+    private fun raw(context: Context, kind: String): String = when (kind) {
+        "video" -> VideoBackupLogger.raw(context)
+        "file" -> FileBackupLogger.raw(context)
+        else -> PhotoBackupLogger.raw(context)
+    }
 
     private fun replace(context: Context, kind: String, text: String) {
-        if (kind == "video") VideoBackupLogger.replace(context, text) else PhotoBackupLogger.replace(context, text)
+        when (kind) {
+            "video" -> VideoBackupLogger.replace(context, text)
+            "file" -> FileBackupLogger.replace(context, text)
+            else -> PhotoBackupLogger.replace(context, text)
+        }
     }
 }
