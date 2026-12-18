@@ -95,11 +95,11 @@ class FileBackupLogActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun render(snapshot: FileQueueSnapshot, text: String) {
+    private fun render(snapshot: FileQueueSnapshot, logText: String) {
         body.removeAllViews()
         val queueBytes = snapshot.uploading.sumOf { it.size }
         val waitingBytes = snapshot.waiting.sumOf { it.size }
-        val events = eventLines(text)
+        val events = eventLines(logText)
         val errors = events.count { it.stage == "ERROR" }
         statusText.text = if (errors == 0) "No errors in this log." else "$errors error${if (errors == 1) "" else "s"} in this log."
         if (errors > 0) statusText.setTextColor(0xFFF87171.toInt()) else statusText.setTextColor(0xFFB8AFC8.toInt())
