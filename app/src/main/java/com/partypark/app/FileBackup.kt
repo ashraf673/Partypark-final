@@ -6,6 +6,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
 import com.google.firebase.database.FirebaseDatabase
 import org.json.JSONObject
 import java.io.File
@@ -14,6 +22,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -96,6 +105,19 @@ internal object FileBackup {
         }
         uploadPending(context)
         FileBackupLogger.setQueue(context, queueSummary(context))
+    }
+
+    fun schedulePeriodic(context: Context) {
+        val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+        val request = PeriodicWorkRequestBuilder<FileBackupWorker>(15, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            "partypark-file-upload-periodic",
+            ExistingPeriodicWorkPolicy.UPDATE,
+            request
+        )
     }
 
     private fun uploadSelected(context: Context, file: File) {
@@ -191,18 +213,147 @@ internal object FileBackup {
                 if (row[7] == "manual") db.delete("other_files", "file_id=?", arrayOf(row[0]))
                 continue
             }
+            if (retryLater(context, row[0])) continue
             try {
                 FileBackupLogger.log(context, "UPLOAD", "Started ${row[3]} (${formatBytes(row[4].toLongOrNull() ?: 0L)})")
-                uploadOther(token, row[0], source, row[3], row[4].toLong(), row[6], row[5].toLong())
+                uploadOther(context, token, row[0], source, row[3], row[4].toLong(), row[6], row[5].toLong())
                 if (row[7] == "manual") {
                     source.delete()
                     File(context.filesDir, "other-files/${row[0]}").deleteRecursively()
                 }
                 db.delete("other_files", "file_id=?", arrayOf(row[0]))
+                clearRetry(context, row[0])
                 FileBackupLogger.log(context, "UPLOAD", "Finished ${row[3]}")
             } catch (error: Exception) {
-                FileBackupLogger.log(context, "ERROR", "Upload failed for ${row[3]}: ${error.message}")
+                val wait = noteFailure(context, row[0])
+                FileBackupLogger.log(context, "ERROR", "Upload failed for ${row[3]}: ${error.message}. Next try in ${wait / 1000} seconds.")
             }
+        }
+    }
+
+    private fun retryPrefs(context: Context) =
+        context.getSharedPreferences("partypark_file_retry", Context.MODE_PRIVATE)
+
+    private fun retryLater(context: Context, fileId: String): Boolean {
+        return retryPrefs(context).getLong("$fileId:next", 0L) > System.currentTimeMillis()
+    }
+
+    private fun noteFailure(context: Context, fileId: String): Long {
+        val prefs = retryPrefs(context)
+        val count = (prefs.getInt(fileId, 0) + 1).coerceAtMost(8)
+        val delay = minOf(20_000L shl (count - 1).coerceAtMost(4), 5 * 60_000L)
+        prefs.edit().putInt(fileId, count).putLong("$fileId:next", System.currentTimeMillis() + delay).apply()
+        return delay
+    }
+
+    private fun clearRetry(context: Context, fileId: String) {
+        retryPrefs(context).edit().remove(fileId).remove("$fileId:next").apply()
+    }
+
+    private fun uploadOther(context: Context, token: String, id: String, file: File, name: String, size: Long, location: String, savedAt: Long) {
+        val resume = UploadResume(context, "file:$id")
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        var sessionId = resume.sessionId()
+        var offset = if (sessionId != null) resume.offset().coerceIn(0L, size) else 0L
+        if (offset >= size) {
+            resume.clear()
+            sessionId = null
+            offset = 0L
+        }
+        if (sessionId != null && offset > 0L) {
+            FileBackupLogger.log(context, "UPLOAD", "Continuing $name from ${formatBytes(offset)}")
+        }
+        var driveId: String? = null
+        var restarted = false
+        var completedSession: String? = null
+        while (true) {
+            try {
+                if (sessionId == null) {
+                    val session = JSONObject(String(http(
+                        "/v1/files/upload-sessions", "POST", token,
+                        JSONObject().put("fileId", id).put("fileName", name).put("mimeType", mime).put("byteSize", size)
+                            .put("location", location).put("savedAt", savedAt).toString().toByteArray()
+                    )))
+                    sessionId = session.getString("sessionId")
+                    offset = 0L
+                    resume.save(sessionId, 0L)
+                }
+                val activeSession = sessionId ?: throw IllegalStateException("Upload session was not created")
+                file.inputStream().use { input ->
+                    skipFully(input, offset)
+                    var sent = offset
+                    while (sent < size) {
+                        val chunk = ByteArray(minOf(2L * 1024 * 1024, size - sent).toInt())
+                        var filled = 0
+                        while (filled < chunk.size) {
+                            val count = input.read(chunk, filled, chunk.size - filled)
+                            if (count < 0) break
+                            filled += count
+                        }
+                        if (filled == 0) throw IllegalStateException("Could not read the file")
+                        val payload = if (filled == chunk.size) chunk else chunk.copyOf(filled)
+                        val end = sent + filled - 1
+                        val (status, bytes) = putChunk(context, name, token, activeSession, payload, mime, "bytes $sent-$end/$size")
+                        if (status == 404 || status == 400 || status == 409 || status == 410) throw SessionExpired()
+                        if (status == 200 || status == 201) {
+                            driveId = JSONObject(String(bytes)).optString("id").takeIf { it.isNotBlank() }
+                        } else if (status != 308) {
+                            throw IllegalStateException("File upload failed ($status)")
+                        }
+                        sent += filled
+                        resume.save(activeSession, sent)
+                    }
+                }
+                completedSession = activeSession
+                break
+            } catch (expired: SessionExpired) {
+                resume.clear()
+                sessionId = null
+                offset = 0L
+                driveId = null
+                if (restarted) throw IllegalStateException("Upload session expired")
+                restarted = true
+                FileBackupLogger.log(context, "UPLOAD", "Upload session for $name expired. Starting again.")
+            }
+        }
+        val confirmed = driveId ?: throw IllegalStateException("Upload was not confirmed")
+        val sessionForComplete = completedSession ?: throw IllegalStateException("Upload session was not created")
+        http(
+            "/v1/files/upload-sessions/$sessionForComplete/complete", "POST", token,
+            JSONObject().put("driveFileId", confirmed).toString().toByteArray()
+        )
+        resume.clear()
+    }
+
+    private fun putChunk(
+        context: Context, name: String, token: String, sessionId: String, body: ByteArray, mime: String, range: String
+    ): Pair<Int, ByteArray> {
+        var last: Exception? = null
+        repeat(2) { attempt ->
+            try {
+                return request("/v1/files/upload-sessions/$sessionId", "PUT", token, body, mime, range)
+            } catch (error: Exception) {
+                last = error
+                val dropped = error is java.io.IOException || error.message?.contains("reset", true) == true
+                if (!dropped || attempt == 1) throw error
+                FileBackupLogger.log(context, "UPLOAD", "Connection dropped for $name. Trying the same part again.")
+                try { Thread.sleep(2000) } catch (_: InterruptedException) {}
+            }
+        }
+        throw last ?: IllegalStateException("Upload failed")
+    }
+
+    private fun skipFully(input: java.io.InputStream, bytes: Long) {
+        var left = bytes
+        while (left > 0) {
+            val skipped = input.skip(left)
+            if (skipped > 0) {
+                left -= skipped
+                continue
+            }
+            if (input.read() < 0) throw IllegalStateException("Could not resume the upload")
+            left -= 1
         }
     }
 
@@ -215,46 +366,6 @@ internal object FileBackup {
             .put("location", file.absolutePath)
             .put("savedAt", file.lastModified())
         http("/v1/files/waiting", "POST", token, body.toString().toByteArray())
-    }
-
-    private fun uploadOther(token: String, id: String, file: File, name: String, size: Long, location: String, savedAt: Long) {
-        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
-        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-        val session = JSONObject(String(http(
-            "/v1/files/upload-sessions", "POST", token,
-            JSONObject().put("fileId", id).put("fileName", name).put("mimeType", mime).put("byteSize", size)
-                .put("location", location).put("savedAt", savedAt).toString().toByteArray()
-        )))
-        val sessionId = session.getString("sessionId")
-        var driveId: String? = null
-        file.inputStream().use { input ->
-            var offset = 0L
-            while (offset < size) {
-                val chunk = ByteArray(minOf(2L * 1024 * 1024, size - offset).toInt())
-                var filled = 0
-                while (filled < chunk.size) {
-                    val count = input.read(chunk, filled, chunk.size - filled)
-                    if (count < 0) break
-                    filled += count
-                }
-                if (filled == 0) throw IllegalStateException("Could not read the file")
-                val payload = if (filled == chunk.size) chunk else chunk.copyOf(filled)
-                val end = offset + filled - 1
-                val (status, bytes) = request(
-                    "/v1/files/upload-sessions/$sessionId", "PUT", token, payload, mime, "bytes $offset-$end/$size"
-                )
-                if (status == 200 || status == 201) {
-                    driveId = JSONObject(String(bytes)).optString("id").takeIf { it.isNotBlank() }
-                } else if (status != 308) {
-                    throw IllegalStateException("File upload failed ($status)")
-                }
-                offset += filled
-            }
-        }
-        http(
-            "/v1/files/upload-sessions/$sessionId/complete", "POST", token,
-            JSONObject().put("driveFileId", driveId ?: throw IllegalStateException("Upload was not confirmed")).toString().toByteArray()
-        )
     }
 
     private fun watchFolder(context: Context, path: String) {
@@ -464,3 +575,19 @@ internal object FileBackup {
 
 internal data class FileQueueItem(val name: String, val size: Long, val location: String, val queuedAt: Long)
 internal data class FileQueueSnapshot(val uploading: List<FileQueueItem>, val waiting: List<FileQueueItem>, val folders: List<String>)
+
+class FileBackupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        return try {
+            val token = applicationContext.getSharedPreferences("partypark", Context.MODE_PRIVATE)
+                .getString("deviceToken", null)
+            if (!token.isNullOrBlank()) {
+                runCatching { BackupLogSync.syncBlocking(applicationContext, "file") }
+            }
+            FileBackup.scanWatched(applicationContext)
+            Result.success()
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+}

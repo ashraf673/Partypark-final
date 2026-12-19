@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.provider.MediaStore
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -324,16 +325,21 @@ internal data class QueuedPhoto(
 object PhotoBackupScheduler {
     fun enqueue(context: Context) {
         val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-        val request = OneTimeWorkRequestBuilder<PhotoBackupWorker>().setConstraints(constraints).build()
+        val request = OneTimeWorkRequestBuilder<PhotoBackupWorker>()
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
         WorkManager.getInstance(context).enqueueUniqueWork("partypark-photo-upload", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
     }
 
     fun schedulePeriodic(context: Context) {
         val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
         val request = PeriodicWorkRequestBuilder<PhotoBackupWorker>(15, TimeUnit.MINUTES)
-            .setConstraints(constraints).build()
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            "partypark-photo-upload-periodic", androidx.work.ExistingPeriodicWorkPolicy.KEEP, request
+            "partypark-photo-upload-periodic", androidx.work.ExistingPeriodicWorkPolicy.UPDATE, request
         )
     }
 
@@ -360,8 +366,8 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             return Result.success()
         }
         if (!PhotoBackupApi.backendReachable()) {
-            PhotoBackupLogger.log(applicationContext, "NETWORK", "Partypark backend is unreachable; pausing without retry")
-            return Result.success()
+            PhotoBackupLogger.log(applicationContext, "NETWORK", "Partypark backend is unreachable; retrying")
+            return Result.retry()
         }
         val photo = store.all().firstOrNull() ?: return Result.success()
         PhotoBackupLogger.log(applicationContext, "UPLOAD", "Starting ${photo.name}; bytes=${photo.size}; queue=${store.all().size}")
@@ -385,9 +391,10 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             if (store.all().isNotEmpty()) PhotoBackupScheduler.enqueue(applicationContext)
             Result.success()
         } catch (error: Exception) {
-            PhotoBackupLogger.log(applicationContext, "ERROR", "Upload paused for ${photo.name}: ${error.javaClass.simpleName}: ${error.message}; periodic connectivity check will resume")
+            PhotoBackupLogger.log(applicationContext, "ERROR", "Upload paused for ${photo.name}: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("PhotoBackup", "Cloudflare/Drive upload paused: ${photo.name}", error)
-            Result.success()
+            val message = error.message.orEmpty()
+            if (message.contains("401") || message.contains("403")) Result.success() else Result.retry()
         }
     }
 }

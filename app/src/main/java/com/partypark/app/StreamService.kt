@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -52,6 +53,10 @@ class StreamService : Service() {
     private var localAudioTrack: AudioTrack? = null
     private var videoCapturer: CameraVideoCapturer? = null
     private var eglBase: EglBase? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var streamCamera = true
+    private var streamMic = true
+    private var streamRestarts = 0
 
     private val pendingViewerCandidates = mutableListOf<IceCandidate>()
     private var remoteAnswerSet = false
@@ -104,6 +109,16 @@ class StreamService : Service() {
             noticeHandler.postDelayed(this, 5 * 60 * 1000L)
         }
     }
+    private val restartStream = Runnable {
+        if (!isStreaming) return@Runnable
+        if (streamRestarts >= 3) {
+            Log.e("Partypark", "Live stream did not recover")
+            return@Runnable
+        }
+        streamRestarts += 1
+        Log.w("Partypark", "Live stream dropped. Starting it again.")
+        startStreaming(streamCamera, streamMic)
+    }
     private val appIcon by lazy { BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher) }
 
     override fun onCreate() {
@@ -112,8 +127,11 @@ class StreamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = createNotification()
-        startForeground(NOTIFICATION_ID, notification)
+        startInForeground(
+            camera = isStreaming && streamCamera,
+            mic = isStreaming && streamMic,
+            location = locationCallback != null
+        )
         if (!noticeStarted) {
             noticeStarted = true
             noticeHandler.postDelayed(noticeRunnable, 5 * 60 * 1000L)
@@ -122,11 +140,41 @@ class StreamService : Service() {
         syncPhotoBackupObserver()
         if (videoBackupObserver == null) videoBackupObserver = VideoBackupObserver(applicationContext).also { it.start() }
         VideoBackupScheduler.schedulePeriodic(applicationContext)
+        FileBackup.schedulePeriodic(applicationContext)
         listenForCommands()
         monitorDevicePresence()
+        statusHandler.removeCallbacks(statusRunnable)
         statusHandler.post(statusRunnable)
 
         return START_STICKY
+    }
+
+    private fun granted(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startInForeground(camera: Boolean = false, mic: Boolean = false, location: Boolean = false) {
+        val notification = createNotification()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification)
+            return
+        }
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        if (camera && granted(Manifest.permission.CAMERA)) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (mic && granted(Manifest.permission.RECORD_AUDIO)) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (location && (granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION))) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        }
+        try {
+            startForeground(NOTIFICATION_ID, notification, type)
+        } catch (error: Exception) {
+            Log.e("Partypark", "Could not set the background service type", error)
+            try {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } catch (again: Exception) {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -232,7 +280,7 @@ class StreamService : Service() {
             if (capabilities != null) {
                 if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                     networkType = "wifi"
-                    signalBars = 4
+                    signalBars = wifiBars(capabilities)
                 } else if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
                     networkType = "mobile"
                     try {
@@ -291,6 +339,19 @@ class StreamService : Service() {
         }
     }
 
+    private fun wifiBars(capabilities: NetworkCapabilities): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        val strength = capabilities.signalStrength
+        if (strength == NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED || strength >= 0) return 0
+        return when {
+            strength >= -55 -> 4
+            strength >= -67 -> 3
+            strength >= -75 -> 2
+            strength >= -85 -> 1
+            else -> 0
+        }
+    }
+
     private fun scanMedia() {
         val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
         val ownerUid = prefs.getString("ownerUid", null)
@@ -329,11 +390,19 @@ class StreamService : Service() {
     }
 
     private fun startStreaming(includeCamera: Boolean = true, includeMic: Boolean = true) {
+        streamCamera = includeCamera
+        streamMic = includeMic
+        statusHandler.removeCallbacks(restartStream)
         cleanupStreaming()
 
         try {
+            startInForeground(camera = includeCamera, mic = includeMic, location = locationCallback != null)
             val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
-            val deviceId = prefs.getString("deviceId", null) ?: return
+            val deviceId = prefs.getString("deviceId", null)
+            if (deviceId == null) {
+                stopStreaming()
+                return
+            }
             signalingRef = Firebase.database.reference.child("signaling").child(deviceId)
 
             signalingRef?.removeValue()
@@ -365,18 +434,20 @@ class StreamService : Service() {
                 videoCapturer = createCameraCapturer()
                 if (videoCapturer == null) {
                     Log.e("Partypark", "Camera not available")
-                    if (includeMic) return
-                    cleanupStreaming()
+                    stopStreaming()
                     return
                 }
                 val videoSource = peerConnectionFactory?.createVideoSource(false)
-                val surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase?.eglBaseContext)
+                surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase?.eglBaseContext)
                 videoCapturer?.initialize(surfaceTextureHelper, this, videoSource?.capturerObserver)
                 videoCapturer?.startCapture(640, 480, 30)
                 localVideoTrack = peerConnectionFactory?.createVideoTrack("video", videoSource)
             }
 
-            val iceServers = listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+            val iceServers = listOf(
+                PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
+            )
             val rtcConfig = PeerConnection.RTCConfiguration(iceServers)
 
             peerConnection = peerConnectionFactory?.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -392,7 +463,24 @@ class StreamService : Service() {
                 override fun onRemoveStream(stream: MediaStream) {}
                 override fun onDataChannel(p0: DataChannel?) {}
                 override fun onIceConnectionReceivingChange(p0: Boolean) {}
-                override fun onIceConnectionChange(p0: PeerConnection.IceConnectionState?) {}
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    when (state) {
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED -> {
+                            streamRestarts = 0
+                            statusHandler.removeCallbacks(restartStream)
+                        }
+                        PeerConnection.IceConnectionState.FAILED -> {
+                            statusHandler.removeCallbacks(restartStream)
+                            statusHandler.postDelayed(restartStream, 2000)
+                        }
+                        PeerConnection.IceConnectionState.DISCONNECTED -> {
+                            statusHandler.removeCallbacks(restartStream)
+                            statusHandler.postDelayed(restartStream, 8000)
+                        }
+                        else -> Unit
+                    }
+                }
                 override fun onIceGatheringChange(p0: PeerConnection.IceGatheringState?) {}
                 override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
                 override fun onRenegotiationNeeded() {}
@@ -434,7 +522,9 @@ class StreamService : Service() {
                                 "ts" to System.currentTimeMillis()
                             ))
                         }
-                        override fun onSetFailure(p0: String?) {}
+                        override fun onSetFailure(error: String?) {
+                            Log.e("Partypark", "Could not apply the local stream offer: $error")
+                        }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onCreateFailure(p0: String?) {}
                     }, sdp)
@@ -460,7 +550,9 @@ class StreamService : Service() {
                             }
                             pendingViewerCandidates.clear()
                         }
-                        override fun onSetFailure(p0: String?) {}
+                        override fun onSetFailure(error: String?) {
+                            Log.e("Partypark", "Could not apply the viewer answer: $error")
+                        }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onCreateFailure(p0: String?) {}
                     }, answer)
@@ -474,17 +566,26 @@ class StreamService : Service() {
 
         } catch (e: Exception) {
             Log.e("Partypark", "Stream start failed", e)
-            cleanupStreaming()
+            stopStreaming()
         }
     }
 
+    private fun stopStreaming() {
+        cleanupStreaming()
+        runCatching { startInForeground(location = locationCallback != null) }
+    }
+
     private fun cleanupStreaming() {
+        isStreaming = false
+        statusHandler.removeCallbacks(restartStream)
         try {
             viewerCandidatesListener?.let { signalingRef?.child("viewerCandidates")?.removeEventListener(it) }
             answerListener?.let { signalingRef?.child("answer")?.removeEventListener(it) }
         } catch (e: Exception) {}
         viewerCandidatesListener = null
         answerListener = null
+        try { signalingRef?.removeValue() } catch (e: Exception) {}
+        signalingRef = null
 
         try {
             videoCapturer?.stopCapture()
@@ -493,9 +594,15 @@ class StreamService : Service() {
         } catch (e: Exception) {}
 
         try {
+            surfaceTextureHelper?.dispose()
+            surfaceTextureHelper = null
+        } catch (e: Exception) {}
+
+        try {
             peerConnection?.close()
             peerConnection = null
         } catch (e: Exception) {}
+        statusHandler.removeCallbacks(restartStream)
 
         try {
             peerConnectionFactory?.dispose()
@@ -509,7 +616,6 @@ class StreamService : Service() {
 
         localVideoTrack = null
         localAudioTrack = null
-        isStreaming = false
         remoteAnswerSet = false
         pendingViewerCandidates.clear()
 
@@ -533,6 +639,10 @@ class StreamService : Service() {
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
             override fun onCancelled(error: DatabaseError) {
                 Log.e("Partypark", "Command listener cancelled", error.toException())
+                commandRef?.removeEventListener(this)
+                commandListener = null
+                commandRef = null
+                statusHandler.postDelayed({ listenForCommands() }, 15000)
             }
         }
         commandRef?.addChildEventListener(commandListener!!)
@@ -547,7 +657,7 @@ class StreamService : Service() {
             "start_stream" -> startStreaming()
             "start_stream_audio" -> startStreaming(includeCamera = false, includeMic = true)
             "start_stream_video" -> startStreaming(includeCamera = true, includeMic = false)
-            "stop_stream" -> cleanupStreaming()
+            "stop_stream" -> stopStreaming()
             "switch_camera" -> switchCamera()
             "flashlight" -> toggleFlashlight()
             "mic_off" -> localAudioTrack?.setEnabled(false)
@@ -573,13 +683,25 @@ class StreamService : Service() {
     private fun toggleFlashlight() {
         try {
             val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
-                cameraManager.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: return
+            val enumerator = Camera2Enumerator(this)
+            val names = enumerator.deviceNames
+            val cameraId = names.firstOrNull { enumerator.isFrontFacing(it) == isFrontCamera && cameraHasFlash(cameraManager, it) }
+                ?: names.firstOrNull { cameraHasFlash(cameraManager, it) }
+                ?: return
             flashlightOn = !flashlightOn
             cameraManager.setTorchMode(cameraId, flashlightOn)
         } catch (e: Exception) {
+            flashlightOn = false
             Log.e("Partypark", "Flashlight failed", e)
+        }
+    }
+
+    private fun cameraHasFlash(cameraManager: CameraManager, cameraId: String): Boolean {
+        return try {
+            cameraManager.getCameraCharacteristics(cameraId)
+                .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -592,6 +714,13 @@ class StreamService : Service() {
         val ownerUid = prefs.getString("ownerUid", null) ?: return
         val deviceId = prefs.getString("deviceId", null) ?: return
         stopLocationUpdates()
+        runCatching {
+            startInForeground(
+                camera = isStreaming && streamCamera,
+                mic = isStreaming && streamMic,
+                location = true
+            )
+        }
 
         val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
             .setMaxUpdates(1)
@@ -612,6 +741,7 @@ class StreamService : Service() {
                         "timestamp" to System.currentTimeMillis()
                     ))
                 stopLocationUpdates()
+                refreshForeground()
             }
         }
         fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback!!, Looper.getMainLooper())
@@ -624,7 +754,17 @@ class StreamService : Service() {
         locationCallback = null
     }
 
-    private val stopLocationRunnable = Runnable { stopLocationUpdates() }
+    private val stopLocationRunnable = Runnable {
+        stopLocationUpdates()
+        refreshForeground()
+    }
+
+    private fun refreshForeground() {
+        runCatching {
+            if (isStreaming) startInForeground(streamCamera, streamMic, location = false)
+            else startInForeground()
+        }
+    }
 
     private fun createCameraCapturer(): CameraVideoCapturer? {
         return try {
@@ -687,12 +827,16 @@ class StreamService : Service() {
         photoBackupObserver = null
         videoBackupObserver?.stop()
         videoBackupObserver = null
-        super.onDestroy()
         statusHandler.removeCallbacks(statusRunnable)
+        statusHandler.removeCallbacks(restartStream)
         stopLocationUpdates()
         cleanupStreaming()
         commandListener?.let { listener -> commandRef?.removeEventListener(listener) }
         commandListener = null
         commandRef = null
+        connectionListener?.let { listener -> connectionRef?.removeEventListener(listener) }
+        connectionListener = null
+        connectionRef = null
+        super.onDestroy()
     }
 }

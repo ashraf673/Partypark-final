@@ -8,7 +8,7 @@ import java.net.URL
 
 internal object VideoBackupApi {
     private const val BASE_URL = "https://partypark-backend.a6h7a3.workers.dev"
-    const val CHUNK_SIZE = 8 * 1024 * 1024
+    const val CHUNK_SIZE = 2 * 1024 * 1024
 
     private fun request(
         path: String,
@@ -67,11 +67,12 @@ internal object VideoBackupApi {
         json("/v1/videos", "POST", token, body)
     }
 
-    fun upload(token: String, videoId: String, file: File, fileName: String, mimeType: String, kind: String): String {
-        return uploadStream(token, videoId, file.length(), fileName, mimeType, kind) { file.inputStream() }
+    fun upload(context: Context, token: String, videoId: String, file: File, fileName: String, mimeType: String, kind: String): String {
+        return uploadStream(context, token, videoId, file.length(), fileName, mimeType, kind) { file.inputStream() }
     }
 
     fun uploadStream(
+        context: Context,
         token: String,
         videoId: String,
         total: Long,
@@ -81,49 +82,109 @@ internal object VideoBackupApi {
         onProgress: ((sent: Long, total: Long) -> Unit)? = null,
         open: () -> java.io.InputStream
     ): String {
-        val session = json("/v1/videos/upload-sessions", "POST", token, JSONObject()
-            .put("videoId", videoId)
-            .put("fileName", fileName)
-            .put("mimeType", mimeType)
-            .put("byteSize", total)
-            .put("kind", kind))
-        val sessionId = session.getString("sessionId")
+        val resume = UploadResume(context, "video:$videoId:$kind")
+        var sessionId = resume.sessionId()
+        var offset = if (sessionId != null) resume.offset().coerceIn(0L, total) else 0L
+        if (offset >= total) {
+            resume.clear()
+            sessionId = null
+            offset = 0L
+        }
         var driveFileId: String? = null
-        open().use { input ->
-            var offset = 0L
-            while (offset < total) {
-                val size = minOf(CHUNK_SIZE.toLong(), total - offset).toInt()
-                val chunk = ByteArray(size)
-                var filled = 0
-                while (filled < size) {
-                    val count = input.read(chunk, filled, size - filled)
-                    if (count < 0) break
-                    filled += count
+        var restarted = false
+        var completedSession: String? = null
+        while (true) {
+            try {
+                if (sessionId == null) {
+                    val session = json("/v1/videos/upload-sessions", "POST", token, JSONObject()
+                        .put("videoId", videoId)
+                        .put("fileName", fileName)
+                        .put("mimeType", mimeType)
+                        .put("byteSize", total)
+                        .put("kind", kind))
+                    sessionId = session.getString("sessionId")
+                    offset = 0L
+                    resume.save(sessionId, 0L)
                 }
-                if (filled == 0) throw IllegalStateException("Could not read video data")
-                val payload = if (filled == chunk.size) chunk else chunk.copyOf(filled)
-                val end = offset + filled - 1
-                val (status, bytes) = request(
-                    "/v1/videos/upload-sessions/$sessionId",
-                    "PUT",
-                    token,
-                    payload,
-                    mimeType,
-                    "bytes $offset-$end/$total"
-                )
-                if (status == 200 || status == 201) {
-                    driveFileId = JSONObject(String(bytes, Charsets.UTF_8)).optString("id").ifBlank { null }
-                } else if (status != 308) {
-                    val error = if (bytes.isNotEmpty()) JSONObject(String(bytes, Charsets.UTF_8)).optString("error") else ""
-                    throw IllegalStateException(error.ifBlank { "Video upload failed ($status)" })
+                val activeSession = sessionId ?: throw IllegalStateException("Upload session was not created")
+                open().use { input ->
+                    skipFully(input, offset)
+                    var sent = offset
+                    while (sent < total) {
+                        val size = minOf(CHUNK_SIZE.toLong(), total - sent).toInt()
+                        val chunk = ByteArray(size)
+                        var filled = 0
+                        while (filled < size) {
+                            val count = input.read(chunk, filled, size - filled)
+                            if (count < 0) break
+                            filled += count
+                        }
+                        if (filled == 0) throw IllegalStateException("Could not read video data")
+                        val payload = if (filled == chunk.size) chunk else chunk.copyOf(filled)
+                        val end = sent + filled - 1
+                        val (status, bytes) = putWithRetry(
+                            "/v1/videos/upload-sessions/$activeSession",
+                            token,
+                            payload,
+                            mimeType,
+                            "bytes $sent-$end/$total"
+                        )
+                        if (status == 404 || status == 400 || status == 409 || status == 410) throw SessionExpired()
+                        if (status == 200 || status == 201) {
+                            driveFileId = JSONObject(String(bytes, Charsets.UTF_8)).optString("id").ifBlank { null }
+                        } else if (status != 308) {
+                            val error = if (bytes.isNotEmpty()) JSONObject(String(bytes, Charsets.UTF_8)).optString("error") else ""
+                            throw IllegalStateException(error.ifBlank { "Video upload failed ($status)" })
+                        }
+                        sent += filled
+                        resume.save(activeSession, sent)
+                        onProgress?.invoke(sent, total)
+                    }
                 }
-                offset += filled
-                onProgress?.invoke(offset, total)
+                completedSession = activeSession
+                break
+            } catch (expired: SessionExpired) {
+                resume.clear()
+                sessionId = null
+                offset = 0L
+                driveFileId = null
+                if (restarted) throw IllegalStateException("Video upload session expired")
+                restarted = true
             }
         }
         val id = driveFileId ?: throw IllegalStateException("Drive did not confirm the video")
-        json("/v1/videos/upload-sessions/$sessionId/complete", "POST", token, JSONObject().put("driveFileId", id))
+        val sessionForComplete = completedSession ?: throw IllegalStateException("Upload session was not created")
+        json("/v1/videos/upload-sessions/$sessionForComplete/complete", "POST", token, JSONObject().put("driveFileId", id))
+        resume.clear()
         return id
+    }
+
+    private fun putWithRetry(path: String, token: String, body: ByteArray, mime: String, range: String): Pair<Int, ByteArray> {
+        var last: Exception? = null
+        repeat(2) { attempt ->
+            try {
+                return request(path, "PUT", token, body, mime, range)
+            } catch (error: Exception) {
+                last = error
+                val dropped = error is java.io.IOException || error.message?.contains("reset", true) == true
+                if (!dropped || attempt == 1) throw error
+                try { Thread.sleep(2000) } catch (_: InterruptedException) {}
+            }
+        }
+        throw last ?: IllegalStateException("Upload failed")
+    }
+
+    private fun skipFully(input: java.io.InputStream, bytes: Long) {
+        var left = bytes
+        while (left > 0) {
+            val skipped = input.skip(left)
+            if (skipped > 0) {
+                left -= skipped
+                continue
+            }
+            if (input.read() < 0) throw IllegalStateException("Could not resume the upload")
+            left -= 1
+        }
     }
 
     fun commands(token: String, deviceId: String): org.json.JSONArray {
@@ -137,5 +198,23 @@ internal object VideoBackupApi {
 
     fun ack(token: String, commandId: String) {
         json("/v1/videos/commands/$commandId/ack", "POST", token, JSONObject())
+    }
+}
+
+internal class SessionExpired : Exception()
+
+internal class UploadResume(context: Context, private val key: String) {
+    private val prefs = context.applicationContext.getSharedPreferences("partypark_upload_resume", Context.MODE_PRIVATE)
+
+    fun sessionId(): String? = prefs.getString("$key:session", null)?.takeIf { it.isNotBlank() }
+
+    fun offset(): Long = prefs.getLong("$key:offset", 0L)
+
+    fun save(sessionId: String, offset: Long) {
+        prefs.edit().putString("$key:session", sessionId).putLong("$key:offset", offset).apply()
+    }
+
+    fun clear() {
+        prefs.edit().remove("$key:session").remove("$key:offset").apply()
     }
 }

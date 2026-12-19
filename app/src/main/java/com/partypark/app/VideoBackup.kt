@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.provider.MediaStore
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -26,6 +27,7 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val SEVEN_DAYS_MS = 7L * 24 * 60 * 60 * 1000
 private const val COMMAND_POLL_MS = 20_000L
@@ -42,7 +44,7 @@ class VideoBackupObserver private constructor(context: Context, private val thre
     private val store = VideoBackupStore(appContext)
     private val pollCommands: Runnable = object : Runnable {
         override fun run() {
-            try { VideoBackupScheduler.enqueue(appContext) } catch (_: Exception) {}
+            try { VideoBackupScheduler.enqueue(appContext, ExistingWorkPolicy.KEEP) } catch (_: Exception) {}
             handler.postDelayed(this, COMMAND_POLL_MS)
         }
     }
@@ -489,23 +491,38 @@ internal data class VideoRow(
 )
 
 object VideoBackupScheduler {
-    fun enqueue(context: Context) {
+    fun enqueue(context: Context, policy: ExistingWorkPolicy = ExistingWorkPolicy.APPEND_OR_REPLACE) {
         val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-        val request = OneTimeWorkRequestBuilder<VideoBackupWorker>().setConstraints(constraints).build()
-        WorkManager.getInstance(context).enqueueUniqueWork("partypark-video-upload", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+        val request = OneTimeWorkRequestBuilder<VideoBackupWorker>()
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork("partypark-video-upload", policy, request)
     }
 
     fun schedulePeriodic(context: Context) {
         val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-        val request = PeriodicWorkRequestBuilder<VideoBackupWorker>(15, TimeUnit.MINUTES).setConstraints(constraints).build()
+        val request = PeriodicWorkRequestBuilder<VideoBackupWorker>(15, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            "partypark-video-upload-periodic", ExistingPeriodicWorkPolicy.KEEP, request
+            "partypark-video-upload-periodic", ExistingPeriodicWorkPolicy.UPDATE, request
         )
     }
 }
 
 class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
+        if (!uploading.compareAndSet(false, true)) return Result.success()
+        try {
+            return doWorkNow()
+        } finally {
+            uploading.set(false)
+        }
+    }
+
+    private fun doWorkNow(): Result {
         val prefs = applicationContext.getSharedPreferences("partypark", Context.MODE_PRIVATE)
         val store = VideoBackupStore(applicationContext)
         store.expireUnsent(System.currentTimeMillis() - SEVEN_DAYS_MS)
@@ -518,21 +535,21 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         runCatching { BackupLogSync.syncBlocking(applicationContext, "video") }
         if (!VideoBackupApi.reachable()) {
             VideoBackupLogger.log(applicationContext, "NETWORK", "Partypark backend is unreachable")
-            return Result.success()
+            return Result.retry()
         }
         val pending = store.pending()
         val beforeMeta = pending?.metaSent
         val beforePreview = pending?.previewSent
-        if (pending != null) sendCatalog(store, token, pending)
-        sendOneCommand(store, token, deviceId)
+        if (pending != null && !sendCatalog(store, token, pending)) return Result.retry()
+        val uploadFailed = sendOneCommand(store, token, deviceId)
         val still = store.pending()
         if (still != null && (still.id != pending?.id || still.metaSent != beforeMeta || still.previewSent != beforePreview)) {
             VideoBackupScheduler.enqueue(applicationContext)
         }
-        return Result.success()
+        return if (uploadFailed) Result.retry() else Result.success()
     }
 
-    private fun sendCatalog(store: VideoBackupStore, token: String, row: VideoRow) {
+    private fun sendCatalog(store: VideoBackupStore, token: String, row: VideoRow): Boolean {
         try {
             if (!row.metaSent) {
                 registerVideo(token, row)
@@ -542,21 +559,23 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             val preview = File(row.previewPath)
             if (!row.previewSent && preview.exists() && row.previewVersion >= 1) {
                 try {
-                    VideoBackupApi.upload(token, row.id, preview, row.id + ".gif", "image/gif", "preview")
+                    VideoBackupApi.upload(applicationContext, token, row.id, preview, row.id + ".gif", "image/gif", "preview")
                 } catch (error: Exception) {
                     if (error.message?.contains("not registered", ignoreCase = true) != true) throw error
                     registerVideo(token, row)
                     store.markMeta(row.id)
                     VideoBackupLogger.log(applicationContext, "META", "Registered ${row.name} again for this phone")
-                    VideoBackupApi.upload(token, row.id, preview, row.id + ".gif", "image/gif", "preview")
+                    VideoBackupApi.upload(applicationContext, token, row.id, preview, row.id + ".gif", "image/gif", "preview")
                 }
                 store.markPreview(row.id)
                 VideoBackupLogger.log(applicationContext, "PREVIEW", "Uploaded gif for ${row.name} (${formatVideoBytes(preview.length())})")
                 preview.delete()
             }
+            return true
         } catch (error: Exception) {
             VideoBackupLogger.log(applicationContext, "ERROR", "Catalog send paused for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("VideoBackup", "Catalog send paused for ${row.name}", error)
+            return false
         }
     }
 
@@ -565,14 +584,14 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         VideoBackupApi.register(token, row.id, row.name, row.size, row.capturedAt, row.location, origin)
     }
 
-    private fun sendOneCommand(store: VideoBackupStore, token: String, deviceId: String) {
+    private fun sendOneCommand(store: VideoBackupStore, token: String, deviceId: String): Boolean {
         val commands = try {
             VideoBackupApi.commands(token, deviceId)
         } catch (error: Exception) {
             VideoBackupLogger.log(applicationContext, "ERROR", "Could not read video commands: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("VideoBackup", "Could not read video commands", error)
             uploadWaitingOriginal(store, token)
-            return
+            return true
         }
         for (index in 0 until commands.length()) {
             val command = commands.getJSONObject(index)
@@ -604,7 +623,7 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             store.stageOriginal(row.id, copied.absolutePath, System.currentTimeMillis(), commandId)
             VideoBackupLogger.log(applicationContext, "COPY", "Stored ${row.name} privately (${formatVideoBytes(copied.length())})")
         }
-        uploadWaitingOriginal(store, token)
+        return uploadWaitingOriginal(store, token)
     }
 
     private fun copyOriginal(row: VideoRow): File? {
@@ -628,17 +647,17 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
         }
     }
 
-    private fun uploadWaitingOriginal(store: VideoBackupStore, token: String) {
-        val next = store.waitingOriginals().firstOrNull() ?: return
+    private fun uploadWaitingOriginal(store: VideoBackupStore, token: String): Boolean {
+        val next = store.waitingOriginals().firstOrNull() ?: return false
         val file = File(next.originalPath)
         if (!file.isFile || file.length() == 0L) {
             store.setUpload(next.id, "failed", "Private copy is missing", 0)
-            return
+            return false
         }
         if (next.originalQueuedAt > 0L && System.currentTimeMillis() - next.originalQueuedAt >= SEVEN_DAYS_MS) {
             file.delete()
             store.expireOriginal(next.id)
-            return
+            return false
         }
         val total = file.length()
         val mime = when {
@@ -654,9 +673,15 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
                 VideoBackupApi.register(token, fresh.id, fresh.name, total, fresh.capturedAt, fresh.location)
                 store.markMeta(next.id)
             }
-            store.setUpload(next.id, "uploading", "Sending ${formatVideoBytes(total)}", 0)
+            val already = UploadResume(applicationContext, "video:${next.id}:full").let { saved ->
+                if (saved.sessionId() != null) saved.offset() else 0L
+            }
+            if (already > 0L && already < total) {
+                VideoBackupLogger.log(applicationContext, "UPLOAD", "Continuing ${next.name} from ${formatVideoBytes(already)}")
+            }
+            store.setUpload(next.id, "uploading", "Sending ${formatVideoBytes(total)}", already)
             VideoBackupLogger.log(applicationContext, "UPLOAD", "Started ${next.name} from private storage bytes=$total")
-            VideoBackupApi.uploadStream(token, next.id, total, next.name, mime, "full", { sent, _ ->
+            VideoBackupApi.uploadStream(applicationContext, token, next.id, total, next.name, mime, "full", { sent, _ ->
                 store.setUpload(next.id, "uploading", "Sent ${formatVideoBytes(sent)} of ${formatVideoBytes(total)}", sent)
             }) {
                 file.inputStream()
@@ -666,10 +691,16 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             store.finishOriginal(next.id, "Uploaded ${formatVideoBytes(total)}")
             VideoBackupLogger.log(applicationContext, "UPLOAD", "Finished ${next.name} and deleted the private copy")
             if (store.waitingOriginals().isNotEmpty()) VideoBackupScheduler.enqueue(applicationContext)
+            return false
         } catch (error: Exception) {
             store.setUpload(next.id, "failed", error.message ?: "Upload failed", next.uploadBytes)
             VideoBackupLogger.log(applicationContext, "ERROR", "Full video upload failed for ${next.name}: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("VideoBackup", "Full video upload failed", error)
+            return true
         }
+    }
+
+    companion object {
+        private val uploading = AtomicBoolean(false)
     }
 }

@@ -120,6 +120,7 @@ class MainActivity : AppCompatActivity() {
                 PhotoBackupScheduler.schedulePeriodic(applicationContext)
             }
             VideoBackupScheduler.schedulePeriodic(applicationContext)
+            FileBackup.schedulePeriodic(applicationContext)
             startBackgroundService()
         }
     }
