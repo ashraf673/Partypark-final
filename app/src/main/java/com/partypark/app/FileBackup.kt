@@ -58,18 +58,18 @@ internal object FileBackup {
                         FileBackupLogger.log(context, "LIST", "$path (${entries.size})")
                         publish(context, path, "", entries)
                     }
-                    "upload" -> {
-                        uploadSelected(context, File(path))
-                        publish(context, File(path).parent ?: ROOT, "Upload started", list(File(path).parent ?: ROOT))
-                    }
+                    "upload" -> uploadOne(context, File(path))
+                    "upload-many" -> uploadMany(context, path)
+                    "approve" -> approveWaiting(context, path)
                     "watch" -> {
                         watchFolder(context, path)
                         publish(context, path, "Backup is on for this folder only. Files already here stay. New files saved in this folder are taken. Subfolders are not included.", list(path))
                     }
                 }
             } catch (error: Exception) {
-                FileBackupLogger.log(context, "ERROR", error.message ?: "Could not read this folder")
-                publish(context, path, error.message ?: "Could not read this folder", emptyList())
+                FileBackupLogger.log(context, "ERROR", error.message ?: "Could not do that")
+                val folder = commandFolder(path)
+                publish(context, folder, error.message ?: "Could not do that", runCatching { list(folder) }.getOrDefault(emptyList()))
             }
         }.start()
     }
@@ -118,6 +118,62 @@ internal object FileBackup {
             ExistingPeriodicWorkPolicy.UPDATE,
             request
         )
+    }
+
+    private fun commandFolder(path: String): String {
+        val first = path.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        if (!first.startsWith("/")) return ROOT
+        val file = File(first)
+        return if (file.isDirectory) file.absolutePath else (file.parent ?: ROOT)
+    }
+
+    private fun uploadOne(context: Context, file: File) {
+        val parent = file.parent ?: ROOT
+        publish(context, parent, "Phone received the upload command for ${file.name}", runCatching { list(parent) }.getOrDefault(emptyList()))
+        uploadSelected(context, file)
+        publish(context, parent, "Phone finished handling ${file.name}. Check Uploaded files or the file log.", runCatching { list(parent) }.getOrDefault(emptyList()))
+    }
+
+    private fun uploadMany(context: Context, raw: String) {
+        val paths = raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+        if (paths.isEmpty()) throw IllegalArgumentException("Select a file first")
+        val parent = File(paths.first()).parent ?: ROOT
+        publish(context, parent, "Phone received ${paths.size} file(s). They will upload one by one.", runCatching { list(parent) }.getOrDefault(emptyList()))
+        paths.forEachIndexed { index, item ->
+            val file = File(item)
+            try {
+                publish(context, parent, "Queued ${index + 1} of ${paths.size}: ${file.name}", runCatching { list(parent) }.getOrDefault(emptyList()))
+                uploadSelected(context, file)
+            } catch (error: Exception) {
+                FileBackupLogger.log(context, "ERROR", "Could not take ${file.name}: ${error.message}")
+                publish(context, parent, "Could not take ${file.name}: ${error.message}", runCatching { list(parent) }.getOrDefault(emptyList()))
+            }
+        }
+        publish(context, parent, "All ${paths.size} file(s) were queued. The phone uploads one at a time.", runCatching { list(parent) }.getOrDefault(emptyList()))
+    }
+
+    private fun approveWaiting(context: Context, fileId: String) {
+        val db = store(context).writableDatabase
+        var source = ""
+        var name = "File"
+        var state = ""
+        db.rawQuery("SELECT source_path, name, state FROM other_files WHERE file_id=?", arrayOf(fileId)).use { cursor ->
+            if (!cursor.moveToFirst()) throw IllegalArgumentException("That waiting file is not on this phone")
+            source = cursor.getString(0) ?: ""
+            name = cursor.getString(1) ?: "File"
+            state = cursor.getString(2) ?: ""
+        }
+        val file = File(source)
+        if (!file.isFile) throw IllegalArgumentException("$name is no longer on the phone")
+        if (state == "waiting") {
+            db.execSQL("UPDATE other_files SET state='direct' WHERE file_id=?", arrayOf(fileId))
+        }
+        clearRetry(context, fileId)
+        FileBackupLogger.log(context, "UPLOAD", "Approved $name (${formatBytes(file.length())})")
+        val parent = file.parent ?: ROOT
+        publish(context, parent, "Phone received the upload approval for $name", runCatching { list(parent) }.getOrDefault(emptyList()))
+        uploadPending(context)
+        publish(context, parent, "Phone finished the approved upload for $name. Refresh Waiting.", runCatching { list(parent) }.getOrDefault(emptyList()))
     }
 
     private fun uploadSelected(context: Context, file: File) {
@@ -480,7 +536,12 @@ internal object FileBackup {
         val owner = prefs.getString("ownerUid", null) ?: return
         val device = prefs.getString("deviceId", null) ?: return
         FirebaseDatabase.getInstance().reference.child("users").child(owner).child("devices").child(device).child("fileList")
-            .setValue(mapOf("path" to if (path.isBlank()) ROOT else path, "note" to note, "entries" to entries))
+            .setValue(mapOf(
+                "path" to if (path.isBlank()) ROOT else path,
+                "note" to note,
+                "at" to System.currentTimeMillis(),
+                "entries" to entries
+            ))
     }
 
     private fun guard(file: File) {
