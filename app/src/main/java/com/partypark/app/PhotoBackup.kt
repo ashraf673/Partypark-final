@@ -73,6 +73,7 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
     }
 
     fun scanNow() {
+        if (WatchnowLink.blocksBackup(appContext)) return
         if (appContext.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PHOTO_BACKUP_ENABLED, false)) {
             observerHandler.post { scanNewImages() }
@@ -81,6 +82,7 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
 
     override fun onChange(selfChange: Boolean, uri: Uri?) {
         super.onChange(selfChange, uri)
+        if (WatchnowLink.blocksBackup(appContext)) return
         if (appContext.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PHOTO_BACKUP_ENABLED, false)) {
             scanNewImages()
@@ -88,6 +90,7 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
     }
 
     private fun scanNewImages() {
+        if (WatchnowLink.blocksBackup(appContext)) return
         val prefs = appContext.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE)
         val enabledAt = prefs.getLong(PHOTO_BACKUP_ENABLED_AT, System.currentTimeMillis())
         val enabledAtSeconds = enabledAt / 1000
@@ -349,6 +352,7 @@ object PhotoBackupScheduler {
 /** Uploads compressed thumbnails, commits metadata, and only then removes the local copy. */
 class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
+        if (WatchnowLink.blocksBackup(applicationContext)) return Result.success()
         val prefs = applicationContext.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE)
         val store = PhotoBackupStore(applicationContext)
         val removed = store.expireOlderThan(System.currentTimeMillis() - PHOTO_SEVEN_DAYS_MS)

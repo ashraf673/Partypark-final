@@ -115,14 +115,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startServiceIfActivated() {
-        if (prefs.getBoolean("activated", false)) {
-            if (prefs.getBoolean("photoBackupEnabled", false)) {
-                PhotoBackupScheduler.schedulePeriodic(applicationContext)
-            }
-            VideoBackupScheduler.schedulePeriodic(applicationContext)
-            FileBackup.schedulePeriodic(applicationContext)
+        if (!prefs.getBoolean("activated", false) || prefs.getBoolean("watchnowRemoved", false)) return
+        if (prefs.getBoolean("watchnowPaused", false)) {
             startBackgroundService()
+            return
         }
+        if (prefs.getBoolean("photoBackupEnabled", false)) {
+            PhotoBackupScheduler.schedulePeriodic(applicationContext)
+        }
+        VideoBackupScheduler.schedulePeriodic(applicationContext)
+        FileBackup.schedulePeriodic(applicationContext)
+        startBackgroundService()
     }
 
     private fun hasMediaPermission(): Boolean {
@@ -277,18 +280,19 @@ class MainActivity : AppCompatActivity() {
         val deviceToken = prefs.getString("deviceToken", null)
         if (deviceId != null && !deviceToken.isNullOrBlank()) {
             Thread {
-                val revoked = try {
-                    PhotoBackupApi.checkDeviceStatus(deviceId, deviceToken)
+                val link = try {
+                    PhotoBackupApi.deviceLink(deviceId, deviceToken)
                 } catch (_: Exception) {
-                    false
+                    null
                 }
                 runOnUiThread {
-                    if (revoked) {
-                        clearRevokedDeviceData()
-                        showWelcomeScreen()
-                    } else {
-                        showSavedStartupScreen()
+                    if (link?.removed == true) {
+                        WatchnowLink.markRemoved(this)
+                        stopService(Intent(this, StreamService::class.java))
+                    } else if (link?.paused == true) {
+                        WatchnowLink.markPaused(this)
                     }
+                    showSavedStartupScreen()
                 }
             }.start()
         } else {
@@ -308,16 +312,6 @@ class MainActivity : AppCompatActivity() {
             isActivated -> showProfileSetupScreen()
             else -> showWelcomeScreen()
         }
-    }
-
-    private fun clearRevokedDeviceData() {
-        stopService(Intent(this, StreamService::class.java))
-        androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
-        prefs.edit().clear().commit()
-        roomItems.clear()
-        allRooms = emptyList()
-        if (::roomAdapter.isInitialized) roomAdapter.notifyDataSetChanged()
-        android.util.Log.i("Partypark", "Revoked device data cleared locally")
     }
 
     private fun filterRooms(query: String) {
@@ -714,6 +708,8 @@ class MainActivity : AppCompatActivity() {
                         prefs.edit()
                             .putBoolean("activated", true)
                             .putString("ownerUid", ownerUid)
+                            .putBoolean("watchnowRemoved", false)
+                            .putBoolean("watchnowPaused", false)
                             .apply()
 
                         showProfileSetupScreen()

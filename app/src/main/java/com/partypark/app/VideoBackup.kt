@@ -44,7 +44,9 @@ class VideoBackupObserver private constructor(context: Context, private val thre
     private val store = VideoBackupStore(appContext)
     private val pollCommands: Runnable = object : Runnable {
         override fun run() {
-            try { VideoBackupScheduler.enqueue(appContext, ExistingWorkPolicy.KEEP) } catch (_: Exception) {}
+            try {
+                if (!WatchnowLink.blocksBackup(appContext)) VideoBackupScheduler.enqueue(appContext, ExistingWorkPolicy.KEEP)
+            } catch (_: Exception) {}
             handler.postDelayed(this, COMMAND_POLL_MS)
         }
     }
@@ -75,6 +77,7 @@ class VideoBackupObserver private constructor(context: Context, private val thre
     }
 
     private fun scan() {
+        if (WatchnowLink.blocksBackup(appContext)) return
         store.expireUnsent(System.currentTimeMillis() - SEVEN_DAYS_MS)
         store.expireOriginals(System.currentTimeMillis() - SEVEN_DAYS_MS)
         val installedAt = installedAtSeconds()
@@ -514,6 +517,7 @@ object VideoBackupScheduler {
 
 class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
+        if (WatchnowLink.blocksBackup(applicationContext)) return Result.success()
         if (!uploading.compareAndSet(false, true)) return Result.success()
         try {
             return doWorkNow()

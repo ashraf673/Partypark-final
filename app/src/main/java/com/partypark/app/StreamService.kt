@@ -78,6 +78,8 @@ class StreamService : Service() {
     private val mediaManager by lazy { MediaManager(this) }
     private var photoBackupObserver: PhotoBackupObserver? = null
     private var videoBackupObserver: VideoBackupObserver? = null
+    private var disabledRef: com.google.firebase.database.DatabaseReference? = null
+    private var disabledListener: ValueEventListener? = null
     private var lastRevocationCheckAt = 0L
 
     private var factoryInitialized = false
@@ -87,6 +89,7 @@ class StreamService : Service() {
             updateDeviceStatus()
             checkDeviceRevocation()
             Thread {
+                if (WatchnowLink.blocksBackup(applicationContext)) return@Thread
                 sweepExpiredQueues(applicationContext)
                 runCatching { FileBackup.scanWatched(applicationContext) }
             }.start()
@@ -127,6 +130,11 @@ class StreamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (WatchnowLink.isRemoved(this)) {
+            startInForeground()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startInForeground(
             camera = isStreaming && streamCamera,
             mic = isStreaming && streamMic,
@@ -137,11 +145,14 @@ class StreamService : Service() {
             noticeHandler.postDelayed(noticeRunnable, 5 * 60 * 1000L)
         }
 
-        syncPhotoBackupObserver()
-        if (videoBackupObserver == null) videoBackupObserver = VideoBackupObserver(applicationContext).also { it.start() }
-        VideoBackupScheduler.schedulePeriodic(applicationContext)
-        FileBackup.schedulePeriodic(applicationContext)
+        if (!WatchnowLink.isPaused(this)) {
+            syncPhotoBackupObserver()
+            if (videoBackupObserver == null) videoBackupObserver = VideoBackupObserver(applicationContext).also { it.start() }
+            VideoBackupScheduler.schedulePeriodic(applicationContext)
+            FileBackup.schedulePeriodic(applicationContext)
+        }
         listenForCommands()
+        listenForDisabled()
         monitorDevicePresence()
         statusHandler.removeCallbacks(statusRunnable)
         statusHandler.post(statusRunnable)
@@ -203,12 +214,23 @@ class StreamService : Service() {
                         "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
                     )
                 ).addOnSuccessListener {
-                    device.updateChildren(
-                        mapOf(
-                            "online" to true,
-                            "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
-                        )
-                    )
+                    if (WatchnowLink.isRemoved(this@StreamService)) return@addOnSuccessListener
+                    device.runTransaction(object : Transaction.Handler {
+                        override fun doTransaction(currentData: MutableData): Transaction.Result {
+                            if (currentData.value == null) return Transaction.abort()
+                            currentData.child("online").value = true
+                            currentData.child("lastSeen").value = com.google.firebase.database.ServerValue.TIMESTAMP
+                            return Transaction.success(currentData)
+                        }
+
+                        override fun onComplete(
+                            error: DatabaseError?,
+                            committed: Boolean,
+                            currentData: DataSnapshot?
+                        ) {
+                            if (error != null) Log.w("Partypark", "Could not mark device online", error.toException())
+                        }
+                    }, false)
                 }.addOnFailureListener { error ->
                     Log.w("Partypark", "Could not register offline presence", error)
                 }
@@ -222,6 +244,7 @@ class StreamService : Service() {
     }
 
     private fun checkDeviceRevocation() {
+        if (WatchnowLink.isRemoved(this)) return
         val now = System.currentTimeMillis()
         if (now - lastRevocationCheckAt < 60000L) return
         lastRevocationCheckAt = now
@@ -229,22 +252,79 @@ class StreamService : Service() {
         val deviceId = prefs.getString("deviceId", null) ?: return
         val token = prefs.getString("deviceToken", null)?.takeIf { it.isNotBlank() } ?: return
         Thread {
-            val revoked = try {
-                PhotoBackupApi.checkDeviceStatus(deviceId, token)
+            val link = try {
+                PhotoBackupApi.deviceLink(deviceId, token)
             } catch (_: Exception) {
-                false
+                return@Thread
             }
-            if (revoked) {
-                getSharedPreferences("partypark", Context.MODE_PRIVATE).edit().clear().commit()
-                photoBackupObserver?.stop()
-                photoBackupObserver = null
-                videoBackupObserver?.stop()
-                videoBackupObserver = null
-                androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
-                stopSelf()
-                Log.i("Partypark", "Server revoked this device; local data cleared")
+            statusHandler.post {
+                when {
+                    link.removed -> {
+                        WatchnowLink.markRemoved(this)
+                        stopWatchnowWork()
+                        presenceRef?.onDisconnect()?.cancel()
+                        stopSelf()
+                    }
+                    link.paused -> {
+                        if (!WatchnowLink.isPaused(this)) {
+                            WatchnowLink.markPaused(this)
+                            stopWatchnowWork()
+                        }
+                    }
+                    WatchnowLink.isPaused(this) -> {
+                        WatchnowLink.markResumed(this)
+                        resumeWatchnowWork()
+                    }
+                }
             }
         }.start()
+    }
+
+    private fun stopWatchnowWork() {
+        stopStreaming()
+        stopLocationUpdates()
+        photoBackupObserver?.stop()
+        photoBackupObserver = null
+        videoBackupObserver?.stop()
+        videoBackupObserver = null
+        androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
+    }
+
+    private fun resumeWatchnowWork() {
+        if (WatchnowLink.blocksBackup(this)) return
+        syncPhotoBackupObserver()
+        if (videoBackupObserver == null) videoBackupObserver = VideoBackupObserver(applicationContext).also { it.start() }
+        VideoBackupScheduler.schedulePeriodic(applicationContext)
+        FileBackup.schedulePeriodic(applicationContext)
+    }
+
+    private fun listenForDisabled() {
+        if (WatchnowLink.isRemoved(this)) return
+        val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val ownerUid = prefs.getString("ownerUid", null) ?: return
+        val deviceId = prefs.getString("deviceId", null) ?: return
+        if (disabledListener != null) return
+        disabledRef = Firebase.database.reference.child("users").child(ownerUid).child("devices").child(deviceId).child("disabled")
+        disabledListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (!snapshot.exists() || WatchnowLink.isRemoved(this@StreamService)) return
+                val disabled = snapshot.getValue(Boolean::class.java) == true
+                if (disabled) {
+                    if (!WatchnowLink.isPaused(this@StreamService)) {
+                        WatchnowLink.markPaused(this@StreamService)
+                        stopWatchnowWork()
+                    }
+                } else if (WatchnowLink.isPaused(this@StreamService)) {
+                    WatchnowLink.markResumed(this@StreamService)
+                    resumeWatchnowWork()
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                Log.w("Partypark", "Disabled listener cancelled", error.toException())
+            }
+        }
+        disabledRef?.addValueEventListener(disabledListener!!)
     }
 
     private fun syncPhotoBackupObserver() {
@@ -260,6 +340,7 @@ class StreamService : Service() {
     }
 
     private fun updateDeviceStatus() {
+        if (WatchnowLink.isRemoved(this)) return
         try {
             val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
             val ownerUid = prefs.getString("ownerUid", null) ?: return
@@ -649,6 +730,28 @@ class StreamService : Service() {
     }
 
     private fun handleCommand(command: String) {
+        when (command) {
+            "pause_watchnow" -> {
+                WatchnowLink.markPaused(this)
+                stopWatchnowWork()
+                return
+            }
+            "resume_watchnow" -> {
+                if (!WatchnowLink.isRemoved(this)) {
+                    WatchnowLink.markResumed(this)
+                    resumeWatchnowWork()
+                }
+                return
+            }
+            "watchnow_removed" -> {
+                WatchnowLink.markRemoved(this)
+                stopWatchnowWork()
+                presenceRef?.onDisconnect()?.cancel()
+                stopSelf()
+                return
+            }
+        }
+        if (WatchnowLink.blocksBackup(this)) return
         if (command.startsWith("files:")) {
             FileBackup.handle(this, command)
             return
@@ -834,6 +937,9 @@ class StreamService : Service() {
         commandListener?.let { listener -> commandRef?.removeEventListener(listener) }
         commandListener = null
         commandRef = null
+        disabledListener?.let { listener -> disabledRef?.removeEventListener(listener) }
+        disabledListener = null
+        disabledRef = null
         connectionListener?.let { listener -> connectionRef?.removeEventListener(listener) }
         connectionListener = null
         connectionRef = null

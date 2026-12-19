@@ -60,7 +60,7 @@ internal object PhotoBackupApi {
         status == 200 && JSONObject(String(bytes, Charsets.UTF_8)).optBoolean("ok")
     } catch (_: Exception) { false }
 
-    fun checkDeviceStatus(deviceId: String, deviceToken: String): Boolean {
+    fun deviceLink(deviceId: String, deviceToken: String): DeviceLink {
         val (status, bytes) = request(
             "/v1/devices/${java.net.URLEncoder.encode(deviceId, "UTF-8")}/status",
             "GET",
@@ -68,10 +68,15 @@ internal object PhotoBackupApi {
             connectTimeoutMs = 8000,
             readTimeoutMs = 8000
         )
-        if (status == 401 || status == 404) return false
+        if (status == 401 || status == 404) return DeviceLink(paused = false, removed = false)
         if (status !in 200..299) throw IllegalStateException("Device status check failed ($status)")
         val result = JSONObject(String(bytes, Charsets.UTF_8))
-        return result.optBoolean("revoked", false) || !result.optBoolean("allowed", true)
+        val removed = result.optBoolean("removed", false) || result.optBoolean("revoked", false)
+        return DeviceLink(paused = result.optBoolean("paused", false) && !removed, removed = removed)
+    }
+
+    fun checkDeviceStatus(deviceId: String, deviceToken: String): Boolean {
+        return deviceLink(deviceId, deviceToken).removed
     }
 
     fun redeemActivationCode(code: String, deviceId: String, deviceName: String): DeviceCredentials {
@@ -164,3 +169,5 @@ internal object PhotoBackupApi {
         return jsonRequest(path, "PUT", token, JSONObject().put("text", text))
     }
 }
+
+internal data class DeviceLink(val paused: Boolean, val removed: Boolean)

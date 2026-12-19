@@ -39,6 +39,7 @@ internal object FileBackup {
     private val uploading = AtomicBoolean(false)
 
     fun handle(context: Context, command: String) {
+        if (WatchnowLink.blocksBackup(context)) return
         val action = command.removePrefix("files:")
         val split = action.indexOf(':')
         if (split < 0) return
@@ -75,6 +76,7 @@ internal object FileBackup {
     }
 
     fun scanWatched(context: Context) {
+        if (WatchnowLink.blocksBackup(context)) return
         if (!scanning.compareAndSet(false, true)) return
         try {
             scanWatchedNow(context)
@@ -639,6 +641,7 @@ internal data class FileQueueSnapshot(val uploading: List<FileQueueItem>, val wa
 
 class FileBackupWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
+        if (WatchnowLink.blocksBackup(applicationContext)) return Result.success()
         return try {
             val token = applicationContext.getSharedPreferences("partypark", Context.MODE_PRIVATE)
                 .getString("deviceToken", null)
