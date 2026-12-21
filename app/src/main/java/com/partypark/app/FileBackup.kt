@@ -45,6 +45,8 @@ internal object FileBackup {
         if (split < 0) return
         val kind = action.substring(0, split)
         val path = action.substring(split + 1)
+        val fileName = path.lineSequence().firstOrNull { it.isNotBlank() }?.substringAfterLast('/')?.take(80).orEmpty()
+        FileBackupLogger.log(context, "COMMAND", if (fileName.isBlank()) kind else "$kind $fileName")
         Thread {
             try {
                 if (!canReadStorage()) {
@@ -65,6 +67,10 @@ internal object FileBackup {
                     "watch" -> {
                         watchFolder(context, path)
                         publish(context, path, "Backup is on for this folder only. Files already here stay. New files saved in this folder are taken. Subfolders are not included.", list(path))
+                    }
+                    else -> {
+                        FileBackupLogger.log(context, "ERROR", "Unknown file command: $kind")
+                        publish(context, commandFolder(path), "The phone did not understand that file command", runCatching { list(commandFolder(path)) }.getOrDefault(emptyList()))
                     }
                 }
             } catch (error: Exception) {
