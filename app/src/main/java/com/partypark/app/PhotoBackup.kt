@@ -23,9 +23,10 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -130,7 +131,7 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
                         // Capture the new gallery image into private temporary storage immediately.
                         resolver.openInputStream(source)?.use { input ->
                             FileOutputStream(sourceTemp).use { output -> input.copyTo(output) }
-                        } ?: continue
+                        } ?: throw java.io.FileNotFoundException("No item at $source")
                         // Compress only from the private copy so deleting the gallery item cannot interrupt us.
                         createUploadThumbnail(sourceTemp, target)
                         if (!target.exists() || target.length() == 0L || target.length() > 900 * 1024L) {
@@ -145,8 +146,14 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
                     } catch (error: Exception) {
                         sourceTemp.delete()
                         target.delete()
-                        PhotoBackupLogger.log(appContext, "ERROR", "Thumbnail failed for $name: ${error.javaClass.simpleName}: ${error.message}")
-                        Log.e("PhotoBackup", "Could not create thumbnail for $name", error)
+                        val gone = error is java.io.FileNotFoundException ||
+                            (error.message ?: "").contains("No item at", ignoreCase = true)
+                        if (gone) {
+                            holdMissingPhoto(appContext, store, prefs, source.toString(), name, capturedAt)
+                        } else {
+                            PhotoBackupLogger.log(appContext, "ERROR", "Thumbnail failed for $name: ${error.javaClass.simpleName}: ${error.message}")
+                            Log.e("PhotoBackup", "Could not create thumbnail for $name", error)
+                        }
                     }
                 }
             }
@@ -167,6 +174,10 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
 internal fun importFilePhoto(context: Context, file: File) {
     val source = "file-photo:${file.absolutePath}"
     val store = PhotoBackupStore(context)
+    if (!file.isFile) {
+        holdMissingPhoto(context, store, context.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE), source, file.name, System.currentTimeMillis())
+        throw IllegalArgumentException("${file.name} is no longer on the phone")
+    }
     if (store.contains(source)) return
     val backupDir = File(context.filesDir, "photo-backup").apply { mkdirs() }
     val capturedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
@@ -229,8 +240,23 @@ private fun createUploadThumbnail(source: File, target: File) {
     }
 }
 
+internal fun photoKey(source: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(source.toByteArray())
+    return "p" + digest.joinToString("") { "%02x".format(it) }.take(24)
+}
+
+internal fun holdMissingPhoto(context: Context, store: PhotoBackupStore, prefs: android.content.SharedPreferences, source: String, name: String, capturedAt: Long) {
+    val photoId = photoKey(source)
+    if (!store.hold(source, photoId, name, capturedAt)) return
+    PhotoBackupLogger.log(context, "MISSING", "$name is missing on the phone. Waiting for Retry or Cancel.")
+    val token = prefs.getString("deviceToken", null)
+    if (!token.isNullOrBlank()) {
+        runCatching { PhotoBackupApi.reportMissing(token, photoId, name, capturedAt, source) }
+    }
+}
+
 internal class PhotoBackupStore(context: Context) :
-    SQLiteOpenHelper(context, "photo_backup_queue.db", null, 3) {
+    SQLiteOpenHelper(context, "photo_backup_queue.db", null, 4) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE queue (id INTEGER PRIMARY KEY AUTOINCREMENT, source_uri TEXT UNIQUE, " +
@@ -239,6 +265,7 @@ internal class PhotoBackupStore(context: Context) :
         )
         db.execSQL("CREATE TABLE uploaded_sources (source_uri TEXT PRIMARY KEY, uploaded_at INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE expired_sources (source_uri TEXT PRIMARY KEY, expired_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE held_sources (source_uri TEXT PRIMARY KEY, photo_id TEXT NOT NULL, name TEXT, captured_at INTEGER, state TEXT)")
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
@@ -249,14 +276,35 @@ internal class PhotoBackupStore(context: Context) :
             db.execSQL("UPDATE queue SET queued_at = captured_at WHERE queued_at = 0")
             db.execSQL("CREATE TABLE IF NOT EXISTS expired_sources (source_uri TEXT PRIMARY KEY, expired_at INTEGER NOT NULL)")
         }
+        if (oldVersion < 4) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS held_sources (source_uri TEXT PRIMARY KEY, photo_id TEXT NOT NULL, name TEXT, captured_at INTEGER, state TEXT)")
+        }
     }
 
     @Synchronized fun contains(uri: String): Boolean =
         readableDatabase.rawQuery(
             "SELECT 1 FROM queue WHERE source_uri=? UNION ALL SELECT 1 FROM uploaded_sources WHERE source_uri=? " +
-                "UNION ALL SELECT 1 FROM expired_sources WHERE source_uri=? LIMIT 1",
-            arrayOf(uri, uri, uri)
+                "UNION ALL SELECT 1 FROM expired_sources WHERE source_uri=? UNION ALL SELECT 1 FROM held_sources WHERE source_uri=? LIMIT 1",
+            arrayOf(uri, uri, uri, uri)
         ).use { it.moveToFirst() }
+
+    @Synchronized fun hold(uri: String, photoId: String, name: String, capturedAt: Long): Boolean {
+        val exists = readableDatabase.rawQuery("SELECT 1 FROM held_sources WHERE source_uri=? LIMIT 1", arrayOf(uri)).use { it.moveToFirst() }
+        if (exists) return false
+        val values = ContentValues().apply {
+            put("source_uri", uri)
+            put("photo_id", photoId)
+            put("name", name)
+            put("captured_at", capturedAt)
+            put("state", "missing")
+        }
+        writableDatabase.insertWithOnConflict("held_sources", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        return true
+    }
+
+    @Synchronized fun releaseHeld(photoId: String) {
+        writableDatabase.delete("held_sources", "photo_id=?", arrayOf(photoId))
+    }
 
     @Synchronized fun insert(uri: String, path: String, name: String, size: Long, date: Long, queuedAt: Long) {
         val values = ContentValues().apply {
@@ -389,8 +437,8 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
                 if (photo.sourceUri.startsWith("file-photo:")) "files" else null
             )
             PhotoBackupLogger.log(applicationContext, "UPLOAD", "Server confirmed thumbnail commit for " + photo.name)
-            // Persist source history before deleting the pending row to prevent later re-uploads.
             store.markUploaded(photo)
+            runCatching { PhotoBackupApi.clearMissing(deviceToken, photoKey(photo.sourceUri)) }
             file.delete()
             if (store.all().isNotEmpty()) PhotoBackupScheduler.enqueue(applicationContext)
             Result.success()

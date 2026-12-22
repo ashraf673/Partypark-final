@@ -156,6 +156,25 @@ internal object PhotoBackupApi {
         ).optString("photoId")
     }
 
+    fun reportMissing(token: String, photoId: String, name: String, capturedAt: Long, location: String) {
+        jsonRequest(
+            "/v1/photos/missing",
+            "POST",
+            token,
+            JSONObject()
+                .put("photoId", photoId)
+                .put("fileName", name)
+                .put("capturedAt", capturedAt)
+                .put("location", location)
+        )
+    }
+
+    fun clearMissing(token: String, photoId: String) {
+        runCatching {
+            jsonRequest("/v1/photos/$photoId/clear-missing", "POST", token, JSONObject())
+        }
+    }
+
     fun fetchDeviceLog(deviceId: String, token: String, kind: String): JSONObject {
         val path = "/v1/devices/${java.net.URLEncoder.encode(deviceId, "UTF-8")}/logs/$kind"
         val (status, bytes) = request(path, "GET", token, connectTimeoutMs = 15000, readTimeoutMs = 20000)

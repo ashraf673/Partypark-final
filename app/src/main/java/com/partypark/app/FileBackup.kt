@@ -64,6 +64,8 @@ internal object FileBackup {
                     "upload" -> uploadOne(context, File(path))
                     "upload-many" -> uploadMany(context, path)
                     "approve" -> approveWaiting(context, path)
+                    "retry" -> retryMissing(context, path)
+                    "cancel" -> cancelMissing(context, path)
                     "watch" -> {
                         watchFolder(context, path)
                         publish(context, path, "Backup is on for this folder only. Files already here stay. New files saved in this folder are taken. Subfolders are not included.", list(path))
@@ -272,9 +274,9 @@ internal object FileBackup {
             while (cursor.moveToNext()) rows.add(Array(8) { cursor.getString(it) ?: "" })
         }
         for (row in rows) {
-            val source = if (row[7] == "manual") File(row[2]) else File(row[1])
+            val source = if (row[7] == "manual" && File(row[2]).isFile) File(row[2]) else File(row[1])
             if (!source.isFile) {
-                if (row[7] == "manual") db.delete("other_files", "file_id=?", arrayOf(row[0]))
+                holdMissingFile(context, row[0], row[3], row[4].toLongOrNull() ?: 0L, row[6], row[5].toLongOrNull() ?: 0L)
                 continue
             }
             if (retryLater(context, row[0])) continue
@@ -289,8 +291,15 @@ internal object FileBackup {
                 clearRetry(context, row[0])
                 FileBackupLogger.log(context, "UPLOAD", "Finished ${row[3]}")
             } catch (error: Exception) {
-                val wait = noteFailure(context, row[0])
-                FileBackupLogger.log(context, "ERROR", "Upload failed for ${row[3]}: ${error.message}. Next try in ${wait / 1000} seconds.")
+                val gone = error is java.io.FileNotFoundException ||
+                    (error.message ?: "").contains("no longer", ignoreCase = true) ||
+                    !source.isFile
+                if (gone) {
+                    holdMissingFile(context, row[0], row[3], row[4].toLongOrNull() ?: 0L, row[6], row[5].toLongOrNull() ?: 0L)
+                } else {
+                    val wait = noteFailure(context, row[0])
+                    FileBackupLogger.log(context, "ERROR", "Upload failed for ${row[3]}: ${error.message}. Next try in ${wait / 1000} seconds.")
+                }
             }
         }
     }
@@ -419,6 +428,39 @@ internal object FileBackup {
             if (input.read() < 0) throw IllegalStateException("Could not resume the upload")
             left -= 1
         }
+    }
+
+    private fun retryMissing(context: Context, fileId: String) {
+        val db = store(context).writableDatabase
+        db.execSQL("UPDATE other_files SET state='direct' WHERE file_id=? AND state='missing'", arrayOf(fileId))
+        clearRetry(context, fileId)
+        FileBackupLogger.log(context, "RETRY", "Trying the missing file again")
+        uploadPending(context)
+    }
+
+    private fun cancelMissing(context: Context, fileId: String) {
+        store(context).writableDatabase.delete("other_files", "file_id=? AND state='missing'", arrayOf(fileId))
+        val token = context.getSharedPreferences("partypark", Context.MODE_PRIVATE).getString("deviceToken", null) ?: return
+        runCatching { http("/v1/files/$fileId/cancel", "POST", token, "{}".toByteArray()) }
+        FileBackupLogger.log(context, "CANCEL", "Will not retry the missing file")
+    }
+
+    private fun holdMissingFile(context: Context, fileId: String, name: String, size: Long, location: String, savedAt: Long) {
+        val db = store(context).writableDatabase
+        val updated = db.compileStatement("UPDATE other_files SET state='missing' WHERE file_id=? AND state!='missing'").use { statement ->
+            statement.bindString(1, fileId)
+            statement.executeUpdateDelete()
+        }
+        if (updated == 0) return
+        FileBackupLogger.log(context, "MISSING", "$name is missing on the phone. Waiting for Retry or Cancel.")
+        val token = context.getSharedPreferences("partypark", Context.MODE_PRIVATE).getString("deviceToken", null) ?: return
+        val body = JSONObject()
+            .put("fileId", fileId)
+            .put("fileName", name)
+            .put("byteSize", size)
+            .put("location", location)
+            .put("savedAt", savedAt)
+        runCatching { http("/v1/files/missing", "POST", token, body.toString().toByteArray()) }
     }
 
     private fun postWaiting(context: Context, id: String, file: File) {

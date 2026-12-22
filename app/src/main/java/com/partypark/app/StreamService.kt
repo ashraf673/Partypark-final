@@ -752,6 +752,15 @@ class StreamService : Service() {
             }
         }
         if (WatchnowLink.blocksBackup(this)) return
+        if (command.startsWith("photos:retry:")) {
+            val photoId = command.removePrefix("photos:retry:")
+            PhotoBackupStore(this).releaseHeld(photoId)
+            photoBackupObserver?.scanNow()
+            return
+        }
+        if (command.startsWith("photos:cancel:")) {
+            return
+        }
         if (command.startsWith("files:")) {
             FileBackup.handle(this, command)
             return

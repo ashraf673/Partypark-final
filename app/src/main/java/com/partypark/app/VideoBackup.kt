@@ -396,6 +396,13 @@ internal class VideoBackupStore(context: Context) : SQLiteOpenHelper(context, "v
         )
     }
 
+    @Synchronized fun markMissing(id: String, commandId: String) {
+        writableDatabase.execSQL(
+            "UPDATE videos SET upload_state='missing', upload_note=?, command_id=?, original_path='' WHERE video_id=?",
+            arrayOf<Any>("Missing on the phone", commandId, id)
+        )
+    }
+
     @Synchronized fun isSkipped(source: String): Boolean =
         readableDatabase.rawQuery("SELECT 1 FROM skipped_sources WHERE source_uri=? LIMIT 1", arrayOf(source)).use { it.moveToFirst() }
 
@@ -612,6 +619,14 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
                 try { VideoBackupApi.ack(token, commandId) } catch (_: Exception) {}
                 continue
             }
+            if (row.uploadState == "done") {
+                try { VideoBackupApi.ack(token, commandId) } catch (_: Exception) {}
+                continue
+            }
+            if (row.uploadState == "missing" && row.commandId == commandId) {
+                try { VideoBackupApi.missing(token, row.id, commandId) } catch (_: Exception) {}
+                continue
+            }
             val privateCopy = File(row.originalPath)
             if (row.uploadState == "uploading" && privateCopy.isFile && privateCopy.length() > 0L) continue
             if (row.originalPath.isNotBlank() && privateCopy.isFile && privateCopy.length() > 0L) {
@@ -620,8 +635,12 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             }
             val copied = copyOriginal(row)
             if (copied == null) {
-                VideoBackupLogger.log(applicationContext, "MISSING", "Could not copy ${row.name} into private storage")
-                store.setUpload(row.id, "failed", "Could not copy the video", 0)
+                val alreadyHeld = row.uploadState == "missing" && row.commandId == commandId
+                store.markMissing(row.id, commandId)
+                if (!alreadyHeld) {
+                    VideoBackupLogger.log(applicationContext, "MISSING", "${row.name} is missing on the phone. Waiting for Retry or Cancel.")
+                }
+                try { VideoBackupApi.missing(token, row.id, commandId) } catch (_: Exception) {}
                 continue
             }
             store.stageOriginal(row.id, copied.absolutePath, System.currentTimeMillis(), commandId)
@@ -646,7 +665,11 @@ class VideoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             }
         } catch (error: Exception) {
             destination.delete()
-            VideoBackupLogger.log(applicationContext, "ERROR", "Private copy failed for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
+            val gone = error is java.io.FileNotFoundException ||
+                (error.message ?: "").contains("No item at", ignoreCase = true)
+            if (!gone) {
+                VideoBackupLogger.log(applicationContext, "ERROR", "Private copy failed for ${row.name}: ${error.javaClass.simpleName}: ${error.message}")
+            }
             null
         }
     }
