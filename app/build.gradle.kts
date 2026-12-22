@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.partypark.app"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "com.partypark.app"
         minSdk = 26
@@ -62,7 +62,6 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.3.4")
     implementation("androidx.camera:camera-view:1.3.4")
     implementation("io.getstream:stream-webrtc-android:1.3.10")
-    // Keep every Media3 module on the same version.
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
