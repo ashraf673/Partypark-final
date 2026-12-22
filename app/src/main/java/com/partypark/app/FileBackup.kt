@@ -22,6 +22,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -37,6 +38,9 @@ internal object FileBackup {
     private val VIDEO_EXT = setOf("mp4", "mov", "mkv", "3gp", "webm", "avi", "m4v")
     private val scanning = AtomicBoolean(false)
     private val uploading = AtomicBoolean(false)
+    private val work = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "partypark-files").apply { isDaemon = true }
+    }
 
     fun handle(context: Context, command: String) {
         if (WatchnowLink.blocksBackup(context)) return
@@ -47,19 +51,23 @@ internal object FileBackup {
         val path = action.substring(split + 1)
         val fileName = path.lineSequence().firstOrNull { it.isNotBlank() }?.substringAfterLast('/')?.take(80).orEmpty()
         FileBackupLogger.log(context, "COMMAND", if (fileName.isBlank()) kind else "$kind $fileName")
-        Thread {
+        // One file command at a time. Camera folders are large; overlapping uploads
+        // were decoding several photos and rewriting the whole folder list at once.
+        work.execute {
             try {
                 if (!canReadStorage()) {
                     askForStorage(context)
                     FileBackupLogger.log(context, "PERMISSION", "All files access is not allowed")
                     publish(context, path, "Allow all files access in Partypark, then open File manager again", emptyList())
-                    return@Thread
+                    return@execute
                 }
                 when (kind) {
                     "list" -> {
                         val entries = list(path)
-                        FileBackupLogger.log(context, "LIST", "$path (${entries.size})")
-                        publish(context, path, "", entries)
+                        val total = if (path.isBlank()) File(ROOT).listFiles()?.size ?: entries.size else File(path).listFiles()?.size ?: entries.size
+                        val note = if (total > entries.size) "Showing the 400 newest. ${total - entries.size} older items are not in this list." else ""
+                        FileBackupLogger.log(context, "LIST", "$path (${entries.size} of $total)")
+                        publish(context, path, note, entries)
                     }
                     "upload" -> uploadOne(context, File(path))
                     "upload-many" -> uploadMany(context, path)
@@ -80,7 +88,7 @@ internal object FileBackup {
                 val folder = commandFolder(path)
                 publish(context, folder, error.message ?: "Could not do that", runCatching { list(folder) }.getOrDefault(emptyList()))
             }
-        }.start()
+        }
     }
 
     fun scanWatched(context: Context) {
@@ -138,28 +146,29 @@ internal object FileBackup {
     }
 
     private fun uploadOne(context: Context, file: File) {
-        val parent = file.parent ?: ROOT
-        publish(context, parent, "Phone received the upload command for ${file.name}", runCatching { list(parent) }.getOrDefault(emptyList()))
+        // Do not rebuild the folder list here. DCIM/Camera can hold hundreds of
+        // photos, and sending that list on every file stalled later uploads.
+        note(context, "Phone received ${file.name}")
         uploadSelected(context, file)
-        publish(context, parent, "Phone finished handling ${file.name}. Check Uploaded files or the file log.", runCatching { list(parent) }.getOrDefault(emptyList()))
+        note(context, "Finished ${file.name}. A photo goes to Photos → Photos from files, not Gallery.")
     }
 
     private fun uploadMany(context: Context, raw: String) {
         val paths = raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
         if (paths.isEmpty()) throw IllegalArgumentException("Select a file first")
         val parent = File(paths.first()).parent ?: ROOT
-        publish(context, parent, "Phone received ${paths.size} file(s). They will upload one by one.", runCatching { list(parent) }.getOrDefault(emptyList()))
+        note(context, "Phone received ${paths.size} file(s). They will upload one by one.")
         paths.forEachIndexed { index, item ->
             val file = File(item)
             try {
-                publish(context, parent, "Queued ${index + 1} of ${paths.size}: ${file.name}", runCatching { list(parent) }.getOrDefault(emptyList()))
+                note(context, "Queued ${index + 1} of ${paths.size}: ${file.name}")
                 uploadSelected(context, file)
             } catch (error: Exception) {
                 FileBackupLogger.log(context, "ERROR", "Could not take ${file.name}: ${error.message}")
-                publish(context, parent, "Could not take ${file.name}: ${error.message}", runCatching { list(parent) }.getOrDefault(emptyList()))
+                note(context, "Could not take ${file.name}: ${error.message}")
             }
         }
-        publish(context, parent, "All ${paths.size} file(s) were queued. The phone uploads one at a time.", runCatching { list(parent) }.getOrDefault(emptyList()))
+        note(context, "All ${paths.size} file(s) were queued. The phone uploads one at a time.")
     }
 
     private fun approveWaiting(context: Context, fileId: String) {
@@ -197,8 +206,13 @@ internal object FileBackup {
     private fun routeNewFile(context: Context, file: File, manual: Boolean) {
         when (kindOf(file)) {
             "photo" -> {
-                importFilePhoto(context, file)
-                FileBackupLogger.log(context, "PHOTO", "Handed ${file.name} to photos")
+                val queued = importFilePhoto(context, file)
+                FileBackupLogger.log(
+                    context,
+                    "PHOTO",
+                    if (queued) "Queued ${file.name} for Photos → Photos from files"
+                    else "${file.name} was already uploaded or already waiting"
+                )
             }
             "video" -> {
                 importFileVideo(context, file)
@@ -568,7 +582,7 @@ internal object FileBackup {
         guard(dir)
         if (!dir.isDirectory) throw IllegalArgumentException("Folder is not available")
         val children = dir.listFiles()?.toList().orEmpty()
-            .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
+            .sortedWith(compareBy<File> { !it.isDirectory }.thenByDescending { it.lastModified() })
             .take(400)
         return children.map { child ->
             mapOf(
@@ -579,6 +593,14 @@ internal object FileBackup {
                 "modified" to child.lastModified()
             )
         }
+    }
+
+    private fun note(context: Context, text: String) {
+        val prefs = context.getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val owner = prefs.getString("ownerUid", null) ?: return
+        val device = prefs.getString("deviceId", null) ?: return
+        FirebaseDatabase.getInstance().reference.child("users").child(owner).child("devices").child(device).child("fileList")
+            .updateChildren(mapOf("note" to text, "at" to System.currentTimeMillis()))
     }
 
     private fun publish(context: Context, path: String, note: String, entries: List<Map<String, Any>>) {

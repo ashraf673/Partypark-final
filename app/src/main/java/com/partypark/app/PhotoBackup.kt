@@ -171,18 +171,22 @@ class PhotoBackupObserver private constructor(context: Context, private val obse
  * A photo chosen in the file manager. Only the compressed copy is queued.
  * The gallery scanner is not involved.
  */
-internal fun importFilePhoto(context: Context, file: File) {
+internal fun importFilePhoto(context: Context, file: File): Boolean {
     val source = "file-photo:${file.absolutePath}"
     val store = PhotoBackupStore(context)
     if (!file.isFile) {
         holdMissingPhoto(context, store, context.getSharedPreferences(PHOTO_PREFS, Context.MODE_PRIVATE), source, file.name, System.currentTimeMillis())
         throw IllegalArgumentException("${file.name} is no longer on the phone")
     }
-    if (store.contains(source)) return
+    if (store.contains(source)) {
+        PhotoBackupLogger.log(context, "FILE", "${file.name} was already uploaded or already waiting")
+        return false
+    }
     val backupDir = File(context.filesDir, "photo-backup").apply { mkdirs() }
     val capturedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
     val safe = file.name.substringBeforeLast('.', file.name).replace(Regex("[^A-Za-z0-9._-]"), "_")
-    val target = File(backupDir, "${capturedAt}_${safe}.jpg")
+    val unique = photoKey(source).drop(1).take(12)
+    val target = File(backupDir, "${capturedAt}_${unique}_${safe}.jpg")
     try {
         createUploadThumbnail(file, target)
         if (!target.exists() || target.length() == 0L || target.length() > 900 * 1024L) {
@@ -192,6 +196,7 @@ internal fun importFilePhoto(context: Context, file: File) {
         store.insert(source, target.absolutePath, "$safe.jpg", target.length(), capturedAt, System.currentTimeMillis())
         PhotoBackupScheduler.enqueue(context)
         PhotoBackupLogger.log(context, "FILE", "Queued photo from files: ${file.name}")
+        return true
     } catch (error: Exception) {
         target.delete()
         PhotoBackupLogger.log(context, "ERROR", "File photo failed for ${file.name}: ${error.message}")
@@ -412,7 +417,10 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             runCatching { BackupLogSync.syncBlocking(applicationContext, "photo") }
             runCatching { BackupLogSync.syncBlocking(applicationContext, "video") }
         }
-        if (!prefs.getBoolean(PHOTO_BACKUP_ENABLED, false)) return Result.success()
+        val backupOn = prefs.getBoolean(PHOTO_BACKUP_ENABLED, false)
+        val chosenFromFiles = store.all().any { it.sourceUri.startsWith("file-photo:") }
+        // A file chosen in the file manager must upload even if gallery backup is off.
+        if (!backupOn && !chosenFromFiles) return Result.success()
         if (deviceToken.isNullOrBlank()) {
             PhotoBackupLogger.log(applicationContext, "UPLOAD", "Cannot upload: device token missing; retry requested")
             return Result.success()
@@ -421,7 +429,9 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             PhotoBackupLogger.log(applicationContext, "NETWORK", "Partypark backend is unreachable; retrying")
             return Result.retry()
         }
-        val photo = store.all().firstOrNull() ?: return Result.success()
+        val queued = store.all()
+        val photo = if (backupOn) queued.firstOrNull() else queued.firstOrNull { it.sourceUri.startsWith("file-photo:") }
+        if (photo == null) return Result.success()
         PhotoBackupLogger.log(applicationContext, "UPLOAD", "Starting ${photo.name}; bytes=${photo.size}; queue=${store.all().size}")
         val file = File(photo.path)
 
@@ -446,7 +456,12 @@ class PhotoBackupWorker(context: Context, params: WorkerParameters) : Worker(con
             PhotoBackupLogger.log(applicationContext, "ERROR", "Upload paused for ${photo.name}: ${error.javaClass.simpleName}: ${error.message}")
             Log.e("PhotoBackup", "Cloudflare/Drive upload paused: ${photo.name}", error)
             val message = error.message.orEmpty()
-            if (message.contains("401") || message.contains("403")) Result.success() else Result.retry()
+            if (message.contains("401") || message.contains("403")) {
+                store.remove(photo.id)
+                PhotoBackupLogger.log(applicationContext, "ERROR", "Skipped ${photo.name} after the server refused it, so the next photo can upload")
+                if (store.all().isNotEmpty()) PhotoBackupScheduler.enqueue(applicationContext)
+                Result.success()
+            } else Result.retry()
         }
     }
 }
