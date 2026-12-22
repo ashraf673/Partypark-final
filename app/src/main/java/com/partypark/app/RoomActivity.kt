@@ -47,6 +47,10 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
@@ -130,6 +134,16 @@ class RoomActivity : AppCompatActivity() {
     private var currentRoomCode: String? = null
     private var loadedUrl: String? = null
     private var usingExo = false
+    private var usingVlc = false
+    private var vlcWantsPlay = false
+    private var libVlc: LibVLC? = null
+    private var vlcPlayer: MediaPlayer? = null
+    private var vlcLayout: VLCVideoLayout? = null
+    private var directPlayUrl: String? = null
+    private var directReferer: String? = null
+    private var vlcTriedForUrl: String? = null
+    private var vlcStartMs = 0L
+    private var vlcSeekedStart = false
     private val videoQueue = mutableListOf<String>()
     private val playHistory = mutableListOf<String>()
     private val titles = HashMap<String, String>()
@@ -386,6 +400,7 @@ class RoomActivity : AppCompatActivity() {
         pausedForReturn = false
         backgroundPlay = false
         usingExo = false
+        stopVlc()
         youtubeMode = false
         youtubePlaying = false
         youtubePositionSeconds = 0.0
@@ -431,6 +446,8 @@ class RoomActivity : AppCompatActivity() {
             if (usingExo) {
                 exoPlayer?.setForegroundMode(true)
                 exoPlayer?.playWhenReady = true
+            } else if (usingVlc && vlcWantsPlay) {
+                vlcPlayer?.play()
             }
             PlaybackService.start(this, displayTitle(), true)
         } else if (wasPlaying && !userPaused) {
@@ -438,6 +455,7 @@ class RoomActivity : AppCompatActivity() {
             pausedForReturn = true
             suppressSync = true
             if (usingExo) exoPlayer?.playWhenReady = false
+            else if (usingVlc) vlcPlayer?.pause()
             else playerWebView.evaluateJavascript(
                 "if(window.player&&player.pauseVideo){window.suppressUntil=Date.now()+4000;player.pauseVideo();}",
                 null
@@ -471,7 +489,10 @@ class RoomActivity : AppCompatActivity() {
             pausedForReturn = false
             suppressSync = true
             if (usingExo) exoPlayer?.playWhenReady = true
-            else playerWebView.evaluateJavascript(
+            else if (usingVlc) {
+                vlcWantsPlay = true
+                vlcPlayer?.play()
+            } else playerWebView.evaluateJavascript(
                 "if(window.player&&player.playVideo){window.suppressUntil=Date.now()+2500;player.playVideo();}",
                 null
             )
@@ -575,6 +596,12 @@ class RoomActivity : AppCompatActivity() {
                 )
                 return
             }
+            val damaged = directPlayUrl
+            if (damaged != null && isGlitchError(error) && vlcTriedForUrl != damaged) {
+                vlcTriedForUrl = damaged
+                playWithVlc(damaged, (exoPlayer?.currentPosition ?: 0L) / 1000.0, !userPaused, directReferer)
+                return
+            }
             driveFallbackId = null
             recoverStoppedStream()
         }
@@ -603,7 +630,9 @@ class RoomActivity : AppCompatActivity() {
     private fun mediaIsPlaying(): Boolean {
         if (!::roomLayout.isInitialized || roomLayout.visibility != View.VISIBLE) return false
         if (loadedUrl.isNullOrBlank()) return false
-        return if (usingExo) {
+        return if (usingVlc) {
+            vlcWantsPlay
+        } else if (usingExo) {
             exoPlayer?.playWhenReady == true && exoPlayer?.playbackState != Player.STATE_IDLE
         } else if (youtubeMode) {
             youtubePlaying
@@ -900,8 +929,16 @@ class RoomActivity : AppCompatActivity() {
                 val roomName = snapshot.child("name").getValue(String::class.java)
                 if (!roomName.isNullOrBlank()) {
                     roomNameText.text = roomName
-                    val position = if (usingExo) exoPlayer?.currentPosition ?: 0L else RoomSession.positionMs
-                    val duration = if (usingExo) exoPlayer?.duration?.takeIf { it > 0L } ?: RoomSession.durationMs else RoomSession.durationMs
+                    val position = when {
+                        usingVlc -> vlcPlayer?.time ?: 0L
+                        usingExo -> exoPlayer?.currentPosition ?: 0L
+                        else -> RoomSession.positionMs
+                    }
+                    val duration = when {
+                        usingVlc -> vlcPlayer?.length?.takeIf { it > 0L } ?: RoomSession.durationMs
+                        usingExo -> exoPlayer?.duration?.takeIf { it > 0L } ?: RoomSession.durationMs
+                        else -> RoomSession.durationMs
+                    }
                     publishMini(position, duration, mediaIsPlaying())
                 }
             }
@@ -1016,6 +1053,12 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun considerRemote(target: Double, playing: Boolean) {
+        if (usingVlc) {
+            val now = (vlcPlayer?.time ?: 0L) / 1000.0
+            if (vlcWantsPlay == playing && kotlin.math.abs(now - target) < 1.5) return
+            applyRemote(target, playing)
+            return
+        }
         if (usingExo) {
             val now = (exoPlayer?.currentPosition ?: 0L) / 1000.0
             val samePlay = exoPlayer?.playWhenReady == playing
@@ -1048,8 +1091,17 @@ class RoomActivity : AppCompatActivity() {
         if (emergencyMode) return
         if (System.currentTimeMillis() < holdRoomClockUntil) return
         if (currentRoomCode == null || loadedUrl == null || localBuffering || !sawPlayback) return
-        val playing = if (usingExo) exoPlayer?.isPlaying == true else if (youtubeMode) youtubePlaying else playPauseBtn.text == "Pause"
+        val playing = when {
+            usingVlc -> vlcWantsPlay && vlcPlayer?.isPlaying == true
+            usingExo -> exoPlayer?.isPlaying == true
+            youtubeMode -> youtubePlaying
+            else -> playPauseBtn.text == "Pause"
+        }
         if (!playing) return
+        if (usingVlc) {
+            publishClock((vlcPlayer?.time ?: 0L) / 1000.0)
+            return
+        }
         if (usingExo) {
             publishClock((exoPlayer?.currentPosition ?: 0L) / 1000.0)
             return
@@ -1108,7 +1160,11 @@ class RoomActivity : AppCompatActivity() {
         holdRoomClockUntil = System.currentTimeMillis() + 3000
         clockPosition = position
         clockAt = System.currentTimeMillis()
-        if (usingExo) {
+        if (usingVlc) {
+            vlcWantsPlay = playing
+            vlcPlayer?.time = (position * 1000).toLong()
+            if (playing) vlcPlayer?.play() else vlcPlayer?.pause()
+        } else if (usingExo) {
             exoPlayer?.seekTo((position * 1000).toLong())
             if (playing) {
                 exoPlayer?.volume = 1f
@@ -1151,6 +1207,25 @@ class RoomActivity : AppCompatActivity() {
 
     private fun seekBy(deltaSec: Double) {
         if (loadedUrl == null) return
+        if (usingVlc) {
+            val now = (vlcPlayer?.time ?: 0L) / 1000.0
+            val duration = (vlcPlayer?.length ?: 0L) / 1000.0
+            var target = (now + deltaSec).coerceAtLeast(0.0)
+            if (duration > 0) target = target.coerceAtMost(duration)
+            holdRoomClockUntil = System.currentTimeMillis() + 6000
+            clockPosition = target
+            clockAt = System.currentTimeMillis()
+            publishClock(target)
+            val notice = if (deltaSec > 0) "+10 by ${myName()}" else "-10 by ${myName()}"
+            val resume = vlcWantsPlay && !userPaused
+            pushState(target, resume, notice)
+            applyingRemote = true
+            vlcPlayer?.time = (target * 1000).toLong()
+            if (resume) vlcPlayer?.play()
+            playerContainer.postDelayed({ applyingRemote = false }, 400)
+            flash(notice)
+            return
+        }
         if (usingExo) {
             val now = (exoPlayer?.currentPosition ?: 0L) / 1000.0
             val duration = (exoPlayer?.duration ?: 0L) / 1000.0
@@ -1605,7 +1680,9 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun applySpeed() {
-        if (usingExo) {
+        if (usingVlc) {
+            vlcPlayer?.rate = playbackSpeed
+        } else if (usingExo) {
             exoPlayer?.setPlaybackSpeed(playbackSpeed)
         } else if (youtubeMode) {
             playerWebView.evaluateJavascript(
@@ -1660,6 +1737,7 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun loadVideo(url: String, startSec: Double, playing: Boolean) {
+        vlcTriedForUrl = null
         showPlayerBox(true)
         rememberTitle(url)
         playerPlaceholder.visibility = View.GONE
@@ -1696,6 +1774,7 @@ class RoomActivity : AppCompatActivity() {
 
     private fun showWeb() {
         usingExo = false
+        stopVlc()
         exoPlayer?.playWhenReady = false
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
@@ -1716,6 +1795,9 @@ class RoomActivity : AppCompatActivity() {
         playing: Boolean,
         referer: String?
     ) {
+        stopVlc()
+        directPlayUrl = videoUrl
+        directReferer = referer
         usingExo = true
         youtubeMode = false
         quietWebPlayers()
@@ -2011,7 +2093,13 @@ class RoomActivity : AppCompatActivity() {
                 clockPosition = sec
                 clockAt = System.currentTimeMillis()
                 publishClock(sec)
-                if (usingExo) {
+                if (usingVlc) {
+                    pushState(sec, vlcWantsPlay)
+                    applyingRemote = true
+                    vlcPlayer?.time = seekBar.progress.toLong()
+                    if (vlcWantsPlay) vlcPlayer?.play()
+                    playerContainer.postDelayed({ applyingRemote = false }, 400)
+                } else if (usingExo) {
                     pushState(sec, exoPlayer?.playWhenReady == true)
                     applyingRemote = true
                     exoPlayer?.seekTo(seekBar.progress.toLong())
@@ -2037,6 +2125,10 @@ class RoomActivity : AppCompatActivity() {
 
     private fun refreshProgress() {
         if (userSeeking) return
+        if (usingVlc) {
+            bindTimes(vlcPlayer?.time ?: 0L, vlcPlayer?.length ?: 0L, vlcWantsPlay)
+            return
+        }
         if (usingExo) {
             bindTimes(exoPlayer?.currentPosition ?: 0L, exoPlayer?.duration ?: 0L, playbackShownPlaying())
             return
@@ -2112,12 +2204,17 @@ class RoomActivity : AppCompatActivity() {
 
     private fun scheduleHideControls() {
         playerControls.removeCallbacks(hideControls)
-        val playing = if (usingExo) exoPlayer?.isPlaying == true else playPauseBtn.text == "Pause"
+        val playing = when {
+            usingVlc -> vlcPlayer?.isPlaying == true
+            usingExo -> exoPlayer?.isPlaying == true
+            else -> playPauseBtn.text == "Pause"
+        }
         if (playing) playerControls.postDelayed(hideControls, 3000)
     }
 
     private fun playbackShownPlaying(): Boolean {
         return when {
+            usingVlc -> vlcWantsPlay
             usingExo -> {
                 val player = exoPlayer
                 player != null &&
@@ -2147,6 +2244,23 @@ class RoomActivity : AppCompatActivity() {
 
     private fun onPlayPauseClicked() {
         if (loadedUrl == null) return
+        if (usingVlc) {
+            val playingNow = vlcWantsPlay
+            val pos = (vlcPlayer?.time ?: 0L) / 1000.0
+            userPaused = playingNow
+            vlcWantsPlay = !playingNow
+            if (playingNow) vlcPlayer?.pause() else {
+                sawPlayback = true
+                vlcPlayer?.play()
+            }
+            val notice = if (playingNow) "${myName()} paused the video" else "${myName()} played the video"
+            pushState(pos, !playingNow, notice)
+            flash(notice)
+            playPauseBtn.text = if (playingNow) "Play" else "Pause"
+            scheduleHideControls()
+            refreshNotification()
+            return
+        }
         if (usingExo) {
             val player = exoPlayer
             val playingNow = playbackShownPlaying()
@@ -2218,8 +2332,16 @@ class RoomActivity : AppCompatActivity() {
             return
         }
         roomMinimized = true
-        val position = if (usingExo) exoPlayer?.currentPosition ?: 0L else 0L
-        val duration = if (usingExo) exoPlayer?.duration?.takeIf { it > 0L } ?: 0L else 0L
+        val position = when {
+            usingVlc -> vlcPlayer?.time ?: 0L
+            usingExo -> exoPlayer?.currentPosition ?: 0L
+            else -> 0L
+        }
+        val duration = when {
+            usingVlc -> vlcPlayer?.length?.takeIf { it > 0L } ?: 0L
+            usingExo -> exoPlayer?.duration?.takeIf { it > 0L } ?: 0L
+            else -> 0L
+        }
         publishMini(position, duration, mediaIsPlaying())
         startActivity(
             Intent(this, MainActivity::class.java)
@@ -2234,6 +2356,8 @@ class RoomActivity : AppCompatActivity() {
         if (usingExo) {
             exoPlayer?.setForegroundMode(true)
             exoPlayer?.playWhenReady = true
+        } else if (usingVlc && vlcWantsPlay) {
+            vlcPlayer?.play()
         }
     }
 
@@ -2255,6 +2379,10 @@ class RoomActivity : AppCompatActivity() {
         suppressSync = true
         exoPlayer?.playWhenReady = false
         exoPlayer?.pause()
+        if (usingVlc) {
+            vlcWantsPlay = false
+            vlcPlayer?.pause()
+        }
         if (::playerWebView.isInitialized) {
             playerWebView.keepPlayingInBackground = false
             playerWebView.onPause()
@@ -2273,7 +2401,10 @@ class RoomActivity : AppCompatActivity() {
             pausedForReturn = false
             suppressSync = true
             if (usingExo) exoPlayer?.playWhenReady = true
-            else playerWebView.evaluateJavascript(
+            else if (usingVlc) {
+                vlcWantsPlay = true
+                vlcPlayer?.play()
+            } else playerWebView.evaluateJavascript(
                 "if(window.player&&player.playVideo){window.suppressUntil=Date.now()+2500;player.playVideo();}",
                 null
             )
@@ -2388,6 +2519,17 @@ class RoomActivity : AppCompatActivity() {
         if (clockAt <= 0L || loadedUrl == null || userPaused) return
         val elapsed = ((System.currentTimeMillis() - clockAt) / 1000.0).coerceIn(0.0, 60.0)
         val target = clockPosition + elapsed
+        if (usingVlc) {
+            val local = (vlcPlayer?.time ?: 0L) / 1000.0
+            if (kotlin.math.abs(target - local) > 3.0) {
+                applyingRemote = true
+                vlcWantsPlay = true
+                vlcPlayer?.time = (target * 1000).toLong()
+                vlcPlayer?.play()
+                playerContainer.postDelayed({ applyingRemote = false }, 1200)
+            }
+            return
+        }
         if (usingExo) {
             val local = (exoPlayer?.currentPosition ?: 0L) / 1000.0
             if (kotlin.math.abs(target - local) > 3.0) {
@@ -2529,6 +2671,110 @@ class RoomActivity : AppCompatActivity() {
         return Regex("[?&]resourcekey=([^&#]+)").find(url)?.groupValues?.get(1)
     }
 
+
+    private fun isGlitchError(error: PlaybackException): Boolean {
+        return error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+    }
+
+    private fun playWithVlc(url: String, startSec: Double, playing: Boolean, referer: String?) {
+        try {
+            usingVlc = true
+            usingExo = false
+            youtubeMode = false
+            vlcWantsPlay = playing
+            vlcStartMs = (startSec * 1000).toLong().coerceAtLeast(0L)
+            vlcSeekedStart = vlcStartMs == 0L
+            quietWebPlayers()
+            exoPlayer?.playWhenReady = false
+            exoPlayer?.stop()
+            exoPlayer?.clearMediaItems()
+            playerView?.visibility = View.GONE
+            val layout = vlcLayout ?: VLCVideoLayout(this).also {
+                it.layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                playerContainer.addView(it, 0)
+                vlcLayout = it
+            }
+            layout.visibility = View.VISIBLE
+            val lib = libVlc ?: LibVLC(this, arrayListOf("--avcodec-hw=none", "--network-caching=2000")).also {
+                libVlc = it
+            }
+            if (referer != null) lib.setUserAgent(StreamExtractor.UA, StreamExtractor.UA)
+            val player = vlcPlayer ?: MediaPlayer(lib).also { created ->
+                created.attachViews(layout, null, false, false)
+                created.setEventListener { event ->
+                    runOnUiThread {
+                        if (!usingVlc) return@runOnUiThread
+                        when (event.type) {
+                            MediaPlayer.Event.Buffering -> setLocalBuffering(event.buffering < 100f)
+                            MediaPlayer.Event.Playing -> {
+                                setLocalBuffering(false)
+                                sawPlayback = true
+                                acceptLocalEvents = true
+                                playerPlaceholder.visibility = View.GONE
+                                if (!vlcSeekedStart) {
+                                    vlcSeekedStart = true
+                                    if (vlcStartMs > 0L) created.time = vlcStartMs
+                                }
+                                if (::playPauseBtn.isInitialized && vlcWantsPlay) playPauseBtn.text = "Pause"
+                            }
+                            MediaPlayer.Event.Paused -> setLocalBuffering(false)
+                            MediaPlayer.Event.EndReached -> onTrackEnded()
+                            MediaPlayer.Event.EncounteredError -> {
+                                usingVlc = false
+                                vlcWantsPlay = false
+                                created.stop()
+                                vlcLayout?.visibility = View.GONE
+                                recoverStoppedStream()
+                            }
+                        }
+                    }
+                }
+                vlcPlayer = created
+                created
+            }
+            player.stop()
+            val media = Media(lib, Uri.parse(url))
+            media.setHWDecoderEnabled(false, false)
+            media.addOption(":codec=avcodec")
+            media.addOption(":avcodec-hw=none")
+            media.addOption(":avcodec-error-resilience=1")
+            media.addOption(":http-user-agent=" + StreamExtractor.UA)
+            if (referer != null) media.addOption(":http-referrer=$referer")
+            player.media = media
+            media.release()
+            playerPlaceholder.visibility = View.GONE
+            if (playing) player.play() else player.pause()
+        } catch (error: Exception) {
+            usingVlc = false
+            vlcWantsPlay = false
+            recoverStoppedStream()
+        }
+    }
+
+    private fun stopVlc() {
+        usingVlc = false
+        vlcWantsPlay = false
+        vlcPlayer?.stop()
+        vlcLayout?.visibility = View.GONE
+    }
+
+    private fun releaseVlc() {
+        stopVlc()
+        vlcPlayer?.detachViews()
+        vlcPlayer?.release()
+        vlcPlayer = null
+        libVlc?.release()
+        libVlc = null
+        vlcLayout?.let { playerContainer.removeView(it) }
+        vlcLayout = null
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
@@ -2544,6 +2790,7 @@ class RoomActivity : AppCompatActivity() {
         PickBus.onRoomPick = null
         if (!backgroundPlay || !bgEnabled()) PlaybackService.stop(this)
         stopListening()
+        releaseVlc()
         exoPlayer?.removeListener(exoListener)
         playerView?.player = null
         exoPlayer = null
