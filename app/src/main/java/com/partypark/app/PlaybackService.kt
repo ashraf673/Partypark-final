@@ -61,14 +61,6 @@ class PlaybackService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
-    /** Transfer a prepared Song Mode player into service ownership. */
-    fun replacePlayer(replacement: ExoPlayer): ExoPlayer {
-        val previous = player
-        previous.clearVideoSurface()
-        player = replacement
-        return previous
-    }
-
     fun removePlaybackNotification() {
         stopForegroundCompat()
     }
