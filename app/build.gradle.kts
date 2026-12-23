@@ -14,6 +14,10 @@ android {
         versionCode = 1
         versionName = "1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Only arm64. libvlc-all otherwise packs four CPU copies and the APK jumps past 150 MB.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
     signingConfigs {
         create("sharedDebug") {
@@ -40,10 +44,7 @@ android {
     packaging {
         jniLibs {
             pickFirsts += listOf(
-                "lib/arm64-v8a/libc++_shared.so",
-                "lib/armeabi-v7a/libc++_shared.so",
-                "lib/x86/libc++_shared.so",
-                "lib/x86_64/libc++_shared.so"
+                "lib/arm64-v8a/libc++_shared.so"
             )
         }
     }
