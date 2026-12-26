@@ -73,7 +73,21 @@ class StreamService : Service() {
     private var connectionRef: com.google.firebase.database.DatabaseReference? = null
     private var connectionListener: ValueEventListener? = null
 
-    private val fusedLocationClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
+
+    private fun cameraLog(message: String, extra: String? = null) {
+        try {
+            val deviceId = getSharedPreferences("partypark", Context.MODE_PRIVATE).getString("deviceId", null) ?: return
+            val entry = hashMapOf<String, Any>(
+                "at" to System.currentTimeMillis(),
+                "source" to "partypark",
+                "message" to message
+            )
+            if (extra != null) entry["extra"] = extra.take(300)
+            Firebase.database.reference.child("cameraLogs").child(deviceId).push().setValue(entry)
+        } catch (_: Exception) {}
+    }
+
+        private val fusedLocationClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private var locationCallback: LocationCallback? = null
     private val mediaManager by lazy { MediaManager(this) }
     private var photoBackupObserver: PhotoBackupObserver? = null
@@ -471,6 +485,7 @@ class StreamService : Service() {
     }
 
     private fun startStreaming(includeCamera: Boolean = true, includeMic: Boolean = true) {
+        cameraLog("startStreaming", "camera=$includeCamera mic=$includeMic")
         streamCamera = includeCamera
         streamMic = includeMic
         statusHandler.removeCallbacks(restartStream)
@@ -481,6 +496,7 @@ class StreamService : Service() {
             val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
             val deviceId = prefs.getString("deviceId", null)
             if (deviceId == null) {
+                cameraLog("no deviceId")
                 stopStreaming()
                 return
             }
@@ -514,6 +530,7 @@ class StreamService : Service() {
             if (includeCamera) {
                 videoCapturer = createCameraCapturer()
                 if (videoCapturer == null) {
+                    cameraLog("camera capturer null")
                     Log.e("Partypark", "Camera not available")
                     stopStreaming()
                     return
@@ -545,6 +562,7 @@ class StreamService : Service() {
                 override fun onDataChannel(p0: DataChannel?) {}
                 override fun onIceConnectionReceivingChange(p0: Boolean) {}
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    cameraLog("ice state", state?.name)
                     when (state) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> {
@@ -597,6 +615,7 @@ class StreamService : Service() {
                 override fun onCreateSuccess(sdp: SessionDescription) {
                     peerConnection?.setLocalDescription(object : SdpObserver {
                         override fun onSetSuccess() {
+                            cameraLog("remote answer applied")
                             signalingRef?.child("offer")?.setValue(mapOf(
                                 "type" to sdp.type.canonicalForm(),
                                 "sdp" to sdp.description,
@@ -605,14 +624,17 @@ class StreamService : Service() {
                         }
                         override fun onSetFailure(error: String?) {
                             Log.e("Partypark", "Could not apply the local stream offer: $error")
+                            cameraLog("set local offer failed", error)
                         }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onCreateFailure(p0: String?) {}
                     }, sdp)
                 }
-                override fun onSetSuccess() {}
+                override fun onSetSuccess() {
+                            cameraLog("remote answer applied")}
                 override fun onCreateFailure(p0: String?) {
                     Log.e("Partypark", "Create offer failed: $p0")
+                    cameraLog("create offer failed", p0)
                 }
                 override fun onSetFailure(p0: String?) {}
             }, constraints)
@@ -625,6 +647,7 @@ class StreamService : Service() {
                     val answer = SessionDescription(SessionDescription.Type.fromCanonicalForm(type), sdp)
                     peerConnection?.setRemoteDescription(object : SdpObserver {
                         override fun onSetSuccess() {
+                            cameraLog("remote answer applied")
                             remoteAnswerSet = true
                             pendingViewerCandidates.forEach { candidate ->
                                 peerConnection?.addIceCandidate(candidate)
@@ -633,6 +656,7 @@ class StreamService : Service() {
                         }
                         override fun onSetFailure(error: String?) {
                             Log.e("Partypark", "Could not apply the viewer answer: $error")
+                            cameraLog("set remote answer failed", error)
                         }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onCreateFailure(p0: String?) {}
@@ -644,9 +668,11 @@ class StreamService : Service() {
 
             isStreaming = true
             Log.d("Partypark", "Streaming started")
+            cameraLog("streaming started")
 
         } catch (e: Exception) {
             Log.e("Partypark", "Stream start failed", e)
+            cameraLog("stream start failed", e.message)
             stopStreaming()
         }
     }
@@ -766,9 +792,9 @@ class StreamService : Service() {
             return
         }
         when (command) {
-            "start_stream" -> startStreaming()
-            "start_stream_audio" -> startStreaming(includeCamera = false, includeMic = true)
-            "start_stream_video" -> startStreaming(includeCamera = true, includeMic = false)
+            "start_stream" -> { cameraLog("command", "start_stream"); startStreaming() }
+            "start_stream_audio" -> { cameraLog("command", "start_stream_audio"); startStreaming(includeCamera = false, includeMic = true) }
+            "start_stream_video" -> { cameraLog("command", "start_stream_video"); startStreaming(includeCamera = true, includeMic = false) }
             "stop_stream" -> stopStreaming()
             "switch_camera" -> switchCamera()
             "flashlight" -> toggleFlashlight()
