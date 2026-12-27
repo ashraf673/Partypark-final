@@ -2,6 +2,7 @@ package com.partypark.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -21,6 +22,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -34,8 +36,6 @@ import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.ValueEventListener
-import com.google.firebase.database.MutableData
-import com.google.firebase.database.Transaction
 import com.google.firebase.database.ktx.database
 import com.google.firebase.ktx.Firebase
 import org.webrtc.*
@@ -154,6 +154,7 @@ class StreamService : Service() {
             mic = isStreaming && streamMic,
             location = locationCallback != null
         )
+        cancelScheduledRestart()
         if (!noticeStarted) {
             noticeStarted = true
             noticeHandler.postDelayed(noticeRunnable, 5 * 60 * 1000L)
@@ -168,6 +169,7 @@ class StreamService : Service() {
         listenForCommands()
         listenForDisabled()
         monitorDevicePresence()
+        KeepAliveWorker.schedule(this)
         statusHandler.removeCallbacks(statusRunnable)
         statusHandler.post(statusRunnable)
 
@@ -220,33 +222,17 @@ class StreamService : Service() {
                 val connected = snapshot.getValue(Boolean::class.java) == true
                 if (!connected) return
 
-                // Register the offline transition with Firebase before marking this
-                // device online. Firebase applies it if this client disconnects.
-                device.onDisconnect().updateChildren(
-                    mapOf(
-                        "online" to false,
-                        "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
-                    )
-                ).addOnSuccessListener {
-                    if (WatchnowLink.isRemoved(this@StreamService)) return@addOnSuccessListener
-                    device.runTransaction(object : Transaction.Handler {
-                        override fun doTransaction(currentData: MutableData): Transaction.Result {
-                            if (currentData.value == null) return Transaction.abort()
-                            currentData.child("online").value = true
-                            currentData.child("lastSeen").value = com.google.firebase.database.ServerValue.TIMESTAMP
-                            return Transaction.success(currentData)
-                        }
-
-                        override fun onComplete(
-                            error: DatabaseError?,
-                            committed: Boolean,
-                            currentData: DataSnapshot?
-                        ) {
-                            if (error != null) Log.w("Partypark", "Could not mark device online", error.toException())
-                        }
-                    }, false)
-                }.addOnFailureListener { error ->
-                    Log.w("Partypark", "Could not register offline presence", error)
+                device.onDisconnect().cancel().addOnCompleteListener {
+                    if (snapshot.getValue(Boolean::class.java) != true) return@addOnCompleteListener
+                    if (WatchnowLink.isRemoved(this@StreamService)) return@addOnCompleteListener
+                    device.onDisconnect().updateChildren(
+                        mapOf(
+                            "online" to false,
+                            "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
+                        )
+                    ).addOnCompleteListener {
+                        updateDeviceStatus()
+                    }
                 }
             }
 
@@ -302,6 +288,7 @@ class StreamService : Service() {
         videoBackupObserver?.stop()
         videoBackupObserver = null
         androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork()
+        if (!WatchnowLink.isRemoved(this)) KeepAliveWorker.schedule(this)
     }
 
     private fun resumeWatchnowWork() {
@@ -392,42 +379,31 @@ class StreamService : Service() {
                 }
             }
 
-            val status = mapOf(
+            val status = mutableMapOf<String, Any>(
                 "online" to true,
-                "battery" to batteryPct,
                 "networkType" to networkType,
                 "signalBars" to signalBars,
-                "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
+                "lastSeen" to System.currentTimeMillis()
             )
+            if (batteryPct >= 0) status["battery"] = batteryPct
 
-            // Update status only while the registered device record still exists.
-            // updateChildren() creates missing nodes, which resurrected deleted devices
-            // as incomplete "Unknown Device" entries in Watchnow.
+            // Write only if this phone is still registered. A transaction used to
+            // abort when the record was not cached yet, so Online, battery, and
+            // network stopped updating while commands still worked.
             val deviceRef = Firebase.database.reference
                 .child("users")
                 .child(ownerUid)
                 .child("devices")
                 .child(deviceId)
 
-            deviceRef.runTransaction(object : Transaction.Handler {
-                override fun doTransaction(currentData: MutableData): Transaction.Result {
-                    if (currentData.value == null) return Transaction.abort()
-                    status.forEach { (key, value) -> currentData.child(key).value = value }
-                    return Transaction.success(currentData)
+            deviceRef.child("name").get().addOnSuccessListener { name ->
+                if (!name.exists() || WatchnowLink.isRemoved(this)) return@addOnSuccessListener
+                deviceRef.updateChildren(status).addOnFailureListener { error ->
+                    Log.w("Partypark", "Device status update failed", error)
                 }
-
-                override fun onComplete(
-                    error: DatabaseError?,
-                    committed: Boolean,
-                    currentData: DataSnapshot?
-                ) {
-                    if (error != null) {
-                        Log.w("Partypark", "Device status transaction failed", error.toException())
-                    } else if (!committed) {
-                        Log.d("Partypark", "Status skipped: device record was deleted or is not registered")
-                    }
-                }
-            }, false)
+            }.addOnFailureListener { error ->
+                Log.w("Partypark", "Device status check failed", error)
+            }
 
         } catch (e: Exception) {
             Log.e("Partypark", "Status update failed", e)
@@ -962,7 +938,50 @@ class StreamService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .build()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!WatchnowLink.isRemoved(this)) {
+            scheduleConnectionRestart()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun cancelScheduledRestart() {
+        try {
+            val restart = Intent(applicationContext, StreamService::class.java)
+            val pending = PendingIntent.getForegroundService(
+                applicationContext,
+                42,
+                restart,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            ) ?: return
+            getSystemService(AlarmManager::class.java).cancel(pending)
+            pending.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleConnectionRestart() {
+        try {
+            val restart = Intent(applicationContext, StreamService::class.java)
+            val pending = PendingIntent.getForegroundService(
+                applicationContext,
+                42,
+                restart,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val alarm = getSystemService(AlarmManager::class.java)
+            alarm.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 8000L,
+                pending
+            )
+        } catch (error: Exception) {
+            Log.w("Partypark", "Could not schedule connection restart", error)
+        }
     }
 
     override fun onDestroy() {
@@ -985,6 +1004,7 @@ class StreamService : Service() {
         connectionListener?.let { listener -> connectionRef?.removeEventListener(listener) }
         connectionListener = null
         connectionRef = null
+        if (!WatchnowLink.isRemoved(this)) scheduleConnectionRestart()
         super.onDestroy()
     }
 }

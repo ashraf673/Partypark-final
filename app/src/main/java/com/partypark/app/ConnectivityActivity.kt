@@ -1,5 +1,6 @@
 package com.partypark.app
 
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -21,6 +22,9 @@ class ConnectivityActivity : AppCompatActivity() {
         checkBattery = findViewById(R.id.check_battery)
         findViewById<LinearLayout>(R.id.item_battery).setOnClickListener {
             openBatterySettings()
+        }
+        findViewById<LinearLayout>(R.id.item_autostart).setOnClickListener {
+            openAutoStartSettings()
         }
         updateChecks()
     }
@@ -52,6 +56,30 @@ class ConnectivityActivity : AppCompatActivity() {
             } catch (e2: Exception) {
                 Toast.makeText(this, "Unable to open battery settings", Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    private fun openAutoStartSettings() {
+        val screens = listOf(
+            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartDetailManagementActivity"),
+            ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+            ComponentName("com.oplus.safecenter", "com.oplus.safecenter.startupapp.StartupAppListActivity")
+        )
+        for (screen in screens) {
+            try {
+                startActivity(Intent().setComponent(screen).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.parse("package:$packageName"))
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "Open Autostart in phone settings and allow Partypark", Toast.LENGTH_LONG).show()
         }
     }
 }

@@ -55,5 +55,29 @@
                 android:clickable="false" />
         </LinearLayout>
 
+        <LinearLayout
+            android:id="@+id/item_autostart"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="?android:attr/selectableItemBackground"
+            android:orientation="vertical"
+            android:paddingVertical="14dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Start after restart"
+                android:textColor="#222222"
+                android:textSize="16sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="On Xiaomi, open Autostart and allow Partypark. Without this, HyperOS will not start the app after a reboot."
+                android:textColor="#666666"
+                android:textSize="13sp" />
+        </LinearLayout>
+
     </LinearLayout>
 </ScrollView>

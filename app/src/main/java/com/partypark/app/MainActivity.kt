@@ -125,6 +125,7 @@ class MainActivity : AppCompatActivity() {
         }
         VideoBackupScheduler.schedulePeriodic(applicationContext)
         FileBackup.schedulePeriodic(applicationContext)
+        KeepAliveWorker.schedule(applicationContext)
         startBackgroundService()
     }
 
