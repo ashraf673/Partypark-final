@@ -11,6 +11,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 
 class PlaylistActivity : AppCompatActivity() {
@@ -73,9 +74,24 @@ class PlaylistDetailActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.playlist_back).setOnClickListener { finish() }
         findViewById<ImageView>(R.id.playlist_add).setOnClickListener { showAdd() }
         val list = findViewById<RecyclerView>(R.id.playlist_list)
-        adapter = VideoAdapter(videos)
+        var touchHelper: ItemTouchHelper? = null
+        adapter = VideoAdapter(videos) { holder -> touchHelper?.startDrag(holder) }
         list.layoutManager = LinearLayoutManager(this)
         list.adapter = adapter
+        val callback = object : ItemTouchHelper.SimpleCallback(ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0) {
+            override fun onMove(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder): Boolean {
+                adapter.move(viewHolder.bindingAdapterPosition, target.bindingAdapterPosition)
+                return true
+            }
+            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
+            override fun isLongPressDragEnabled(): Boolean = false
+            override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+                super.clearView(recyclerView, viewHolder)
+                saveOrder()
+            }
+        }
+        touchHelper = ItemTouchHelper(callback)
+        touchHelper.attachToRecyclerView(list)
         val search = findViewById<EditText>(R.id.playlist_search)
         search.visibility = View.VISIBLE
         search.addTextChangedListener(simpleWatcher { reload(it) })
@@ -103,6 +119,15 @@ class PlaylistDetailActivity : AppCompatActivity() {
                 if (!isDestroyed) reload(findViewById<EditText>(R.id.playlist_search).text.toString())
             }
         }.start()
+    }
+
+    
+    private fun saveOrder() {
+        val lists = PlaylistStore.load(this)
+        val idx = lists.indexOfFirst { it.id == playlistId }
+        if (idx < 0) return
+        lists[idx] = lists[idx].copy(videos = videos.toList())
+        PlaylistStore.save(this, lists)
     }
 
     private fun reload(query: String) {
@@ -189,21 +214,38 @@ private class RowAdapter(
     override fun getItemCount(): Int = items.size
 }
 
-private class VideoAdapter(private val items: List<PlaylistVideo>) : RecyclerView.Adapter<VideoAdapter.Holder>() {
+private class VideoAdapter(
+    private val items: MutableList<PlaylistVideo>,
+    private val onStartDrag: (RecyclerView.ViewHolder) -> Unit
+) : RecyclerView.Adapter<VideoAdapter.Holder>() {
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
-        val name: TextView = view.findViewById(R.id.playlist_name)
-        val count: TextView = view.findViewById(R.id.playlist_count)
+        val name: TextView = view.findViewById(R.id.video_title)
+        val url: TextView = view.findViewById(R.id.video_url)
+        val handle: TextView = view.findViewById(R.id.drag_handle)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_playlist, parent, false)
+        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_playlist_video, parent, false)
         return Holder(view)
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val item = items[position]
         holder.name.text = item.title
-        holder.count.text = item.url
+        holder.url.text = item.url
+        holder.handle.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                onStartDrag(holder)
+            }
+            false
+        }
+    }
+
+    fun move(from: Int, to: Int) {
+        if (from == to || from !in items.indices || to !in items.indices) return
+        val item = items.removeAt(from)
+        items.add(to, item)
+        notifyItemMoved(from, to)
     }
 
     override fun getItemCount(): Int = items.size

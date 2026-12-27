@@ -52,6 +52,7 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.firebase.database.ChildEventListener
@@ -281,6 +282,7 @@ class RoomActivity : AppCompatActivity() {
         durationText = findViewById(R.id.duration_text)
         playerSeek = findViewById(R.id.player_seek)
         queueText = findViewById(R.id.queue_text)
+        findViewById<TextView>(R.id.view_queue_btn).setOnClickListener { showQueueDialog() }
         ytPlayCover = findViewById(R.id.yt_play_cover)
 
         chatAdapter = ChatAdapter(
@@ -1616,6 +1618,77 @@ class RoomActivity : AppCompatActivity() {
         if (emergencyMode) return
         val code = currentRoomCode ?: return
         db.child("rooms").child(code).child("history").setValue(playHistory.toList())
+    }
+
+    
+    private fun showQueueDialog() {
+        if (videoQueue.isEmpty()) {
+            Toast.makeText(this, "Queue is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dialogView = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(16, 16, 16, 16)
+        }
+        val list = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@RoomActivity)
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                600
+            )
+        }
+        val queueItems = videoQueue.toMutableList()
+        var touchHelper: ItemTouchHelper? = null
+        val adapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+            inner class H(v: View) : RecyclerView.ViewHolder(v) {
+                val title: TextView = v.findViewById(R.id.video_title)
+                val handle: TextView = v.findViewById(R.id.drag_handle)
+            }
+            override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+                val v = android.view.LayoutInflater.from(parent.context).inflate(R.layout.item_playlist_video, parent, false)
+                return H(v)
+            }
+            override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+                val h = holder as H
+                val url = queueItems[position]
+                h.title.text = titles[url] ?: url.substringAfterLast('/').take(40)
+                h.itemView.findViewById<TextView>(R.id.video_url).text = url
+                h.handle.setOnTouchListener { _, e ->
+                    if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) touchHelper?.startDrag(h)
+                    false
+                }
+            }
+            override fun getItemCount() = queueItems.size
+            fun move(from: Int, to: Int) {
+                if (from == to || from !in queueItems.indices || to !in queueItems.indices) return
+                val item = queueItems.removeAt(from)
+                queueItems.add(to, item)
+                notifyItemMoved(from, to)
+            }
+        }
+        val callback = object : ItemTouchHelper.SimpleCallback(ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0) {
+            override fun onMove(rv: RecyclerView, vh: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder): Boolean {
+                adapter.move(vh.bindingAdapterPosition, target.bindingAdapterPosition)
+                return true
+            }
+            override fun onSwiped(vh: RecyclerView.ViewHolder, dir: Int) {}
+            override fun isLongPressDragEnabled() = false
+        }
+        touchHelper = ItemTouchHelper(callback)
+        list.adapter = adapter
+        touchHelper.attachToRecyclerView(list)
+        dialogView.addView(list)
+        AlertDialog.Builder(this)
+            .setTitle("Queue")
+            .setView(dialogView)
+            .setPositiveButton("Save") { _, _ ->
+                videoQueue.clear()
+                videoQueue.addAll(queueItems)
+                updateQueueText()
+                syncQueue()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun updateQueueText() {
