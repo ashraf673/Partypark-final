@@ -544,12 +544,19 @@ class StreamService : Service() {
 
             val iceServers = listOf(
                 PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
+                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
+                PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
+                    .setUsername("openrelayproject").setPassword("openrelayproject").createIceServer(),
+                PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443")
+                    .setUsername("openrelayproject").setPassword("openrelayproject").createIceServer(),
+                PeerConnection.IceServer.builder("turns:openrelay.metered.ca:443")
+                    .setUsername("openrelayproject").setPassword("openrelayproject").createIceServer()
             )
             val rtcConfig = PeerConnection.RTCConfiguration(iceServers)
 
             peerConnection = peerConnectionFactory?.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
                 override fun onIceCandidate(candidate: IceCandidate) {
+                    cameraLog("ice candidate", candidate.sdp.take(80))
                     signalingRef?.child("senderCandidates")?.push()?.setValue(mapOf(
                         "sdpMid" to candidate.sdpMid,
                         "sdpMLineIndex" to candidate.sdpMLineIndex,
