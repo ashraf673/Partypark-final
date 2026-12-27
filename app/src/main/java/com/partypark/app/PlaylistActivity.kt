@@ -126,7 +126,7 @@ class PlaylistDetailActivity : AppCompatActivity() {
         val lists = PlaylistStore.load(this)
         val idx = lists.indexOfFirst { it.id == playlistId }
         if (idx < 0) return
-        lists[idx] = lists[idx].copy(videos = videos.toList())
+        lists[idx] = lists[idx].copy(videos = videos.toMutableList())
         PlaylistStore.save(this, lists)
     }
 
