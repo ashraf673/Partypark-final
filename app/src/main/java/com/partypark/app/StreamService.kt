@@ -82,9 +82,40 @@ class StreamService : Service() {
                 "source" to "partypark",
                 "message" to message
             )
-            if (extra != null) entry["extra"] = extra.take(300)
+            if (extra != null) entry["extra"] = extra.take(500)
             Firebase.database.reference.child("cameraLogs").child(deviceId).push().setValue(entry)
         } catch (_: Exception) {}
+    }
+
+    private var sawRelayPath = false
+
+    private fun describeCandidate(sdp: String, who: String): String {
+        val type = Regex("typ (\\w+)").find(sdp)?.groupValues?.get(1) ?: "unknown"
+        val match = Regex("""candidate:\S+ \d+ (\w+) \d+ (\S+) (\d+)""").find(sdp)
+        val proto = match?.groupValues?.get(1)?.lowercase() ?: ""
+        val address = if (match != null) "${match.groupValues[2]}:${match.groupValues[3]}" else "unknown address"
+        if (type == "relay") sawRelayPath = true
+        val where = when (type) {
+            "host" -> if (address.startsWith("192.168.") || address.startsWith("10.") || address.startsWith("172.")) "home Wi-Fi" else "local address"
+            "srflx" -> "public internet"
+            "prflx" -> "discovered address"
+            "relay" -> "TURN relay"
+            else -> type
+        }
+        return "$who path: $where $address via $proto"
+    }
+
+    private fun iceMeaning(state: PeerConnection.IceConnectionState?): String {
+        return when (state) {
+            PeerConnection.IceConnectionState.NEW -> "Phone is preparing the connection"
+            PeerConnection.IceConnectionState.CHECKING -> "Phone is trying the network paths"
+            PeerConnection.IceConnectionState.CONNECTED -> "Phone is connected to Watch Now"
+            PeerConnection.IceConnectionState.COMPLETED -> "Phone finished choosing the best path"
+            PeerConnection.IceConnectionState.DISCONNECTED -> "Phone lost the path. It may come back"
+            PeerConnection.IceConnectionState.FAILED -> "Phone could not find a working path"
+            PeerConnection.IceConnectionState.CLOSED -> "Phone closed the camera connection"
+            else -> "Phone connection: ${state?.name}"
+        }
     }
 
         private val fusedLocationClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
@@ -463,9 +494,14 @@ class StreamService : Service() {
     private var streamCloseReason = "closed"
 
     private fun startStreaming(includeCamera: Boolean = true, includeMic: Boolean = true) {
-        cameraLog("startStreaming", "camera=$includeCamera mic=$includeMic")
+        cameraLog(when {
+            includeCamera && includeMic -> "Phone is opening the camera and microphone"
+            includeCamera -> "Phone is opening the camera only"
+            else -> "Phone is opening the microphone only"
+        })
         streamCamera = includeCamera
         streamMic = includeMic
+        sawRelayPath = false
         statusHandler.removeCallbacks(restartStream)
         streamCloseReason = "replaced by a new stream"
         cleanupStreaming()
@@ -475,8 +511,8 @@ class StreamService : Service() {
             val prefs = getSharedPreferences("partypark", Context.MODE_PRIVATE)
             val deviceId = prefs.getString("deviceId", null)
             if (deviceId == null) {
-                cameraLog("no deviceId")
-                stopStreaming()
+                cameraLog("Phone has no device id, so the camera cannot start")
+                stopStreaming("no device id")
                 return
             }
             signalingRef = Firebase.database.reference.child("signaling").child(deviceId)
@@ -504,14 +540,15 @@ class StreamService : Service() {
                 val audioSource = peerConnectionFactory?.createAudioSource(audioConstraints)
                 localAudioTrack = peerConnectionFactory?.createAudioTrack("audio", audioSource)
                 localAudioTrack?.setEnabled(true)
+                cameraLog("Phone microphone is open")
             }
 
             if (includeCamera) {
                 videoCapturer = createCameraCapturer()
                 if (videoCapturer == null) {
-                    cameraLog("camera capturer null")
+                    cameraLog("Phone camera did not open. HyperOS may be blocking the camera")
                     Log.e("Partypark", "Camera not available")
-                    stopStreaming()
+                    stopStreaming("camera did not open")
                     return
                 }
                 val videoSource = peerConnectionFactory?.createVideoSource(false)
@@ -519,6 +556,7 @@ class StreamService : Service() {
                 videoCapturer?.initialize(surfaceTextureHelper, this, videoSource?.capturerObserver)
                 videoCapturer?.startCapture(640, 480, 30)
                 localVideoTrack = peerConnectionFactory?.createVideoTrack("video", videoSource)
+                cameraLog("Phone camera is open at 640x480")
             }
 
             val iceServers = listOf(
@@ -535,7 +573,7 @@ class StreamService : Service() {
 
             peerConnection = peerConnectionFactory?.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
                 override fun onIceCandidate(candidate: IceCandidate) {
-                    cameraLog("ice candidate", candidate.sdp.take(80))
+                    cameraLog(describeCandidate(candidate.sdp, "Phone"))
                     signalingRef?.child("senderCandidates")?.push()?.setValue(mapOf(
                         "sdpMid" to candidate.sdpMid,
                         "sdpMLineIndex" to candidate.sdpMLineIndex,
@@ -548,7 +586,7 @@ class StreamService : Service() {
                 override fun onDataChannel(p0: DataChannel?) {}
                 override fun onIceConnectionReceivingChange(p0: Boolean) {}
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
-                    cameraLog("ice state", state?.name)
+                    cameraLog(iceMeaning(state))
                     when (state) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> {
@@ -566,7 +604,11 @@ class StreamService : Service() {
                         else -> Unit
                     }
                 }
-                override fun onIceGatheringChange(p0: PeerConnection.IceGatheringState?) {}
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                    if (state == PeerConnection.IceGatheringState.COMPLETE) {
+                        cameraLog(if (sawRelayPath) "Phone found a TURN relay path" else "Phone found no TURN relay. A different network can fail")
+                    }
+                }
                 override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
                 override fun onRenegotiationNeeded() {}
                 override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) {}
@@ -582,6 +624,7 @@ class StreamService : Service() {
                     val lineIndex = snapshot.child("sdpMLineIndex").getValue(Int::class.java) ?: return
                     val candidateSdp = snapshot.child("sdp").getValue(String::class.java) ?: return
                     val candidate = IceCandidate(mid, lineIndex, candidateSdp)
+                    cameraLog(describeCandidate(candidateSdp, "Watch Now"))
 
                     if (remoteAnswerSet) {
                         peerConnection?.addIceCandidate(candidate)
@@ -601,7 +644,7 @@ class StreamService : Service() {
                 override fun onCreateSuccess(sdp: SessionDescription) {
                     peerConnection?.setLocalDescription(object : SdpObserver {
                         override fun onSetSuccess() {
-                            cameraLog("local offer set")
+                            cameraLog("Phone sent its offer to Watch Now")
                             signalingRef?.child("offer")?.setValue(mapOf(
                                 "type" to sdp.type.canonicalForm(),
                                 "sdp" to sdp.description,
@@ -610,17 +653,16 @@ class StreamService : Service() {
                         }
                         override fun onSetFailure(error: String?) {
                             Log.e("Partypark", "Could not apply the local stream offer: $error")
-                            cameraLog("set local offer failed", error)
+                            cameraLog("Phone could not send the offer", error)
                         }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onCreateFailure(p0: String?) {}
                     }, sdp)
                 }
-                override fun onSetSuccess() {
-                            cameraLog("remote answer applied")}
+                override fun onSetSuccess() {}
                 override fun onCreateFailure(p0: String?) {
                     Log.e("Partypark", "Create offer failed: $p0")
-                    cameraLog("create offer failed", p0)
+                    cameraLog("Phone could not create the offer", p0)
                 }
                 override fun onSetFailure(p0: String?) {}
             }, constraints)
@@ -633,7 +675,7 @@ class StreamService : Service() {
                     val answer = SessionDescription(SessionDescription.Type.fromCanonicalForm(type), sdp)
                     peerConnection?.setRemoteDescription(object : SdpObserver {
                         override fun onSetSuccess() {
-                            cameraLog("remote answer applied")
+                            cameraLog("Phone accepted the Watch Now answer")
                             remoteAnswerSet = true
                             pendingViewerCandidates.forEach { candidate ->
                                 peerConnection?.addIceCandidate(candidate)
@@ -642,7 +684,7 @@ class StreamService : Service() {
                         }
                         override fun onSetFailure(error: String?) {
                             Log.e("Partypark", "Could not apply the viewer answer: $error")
-                            cameraLog("set remote answer failed", error)
+                            cameraLog("Phone rejected the Watch Now answer", error)
                         }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onCreateFailure(p0: String?) {}
@@ -654,12 +696,12 @@ class StreamService : Service() {
 
             isStreaming = true
             Log.d("Partypark", "Streaming started")
-            cameraLog("streaming started")
+            cameraLog("Phone camera stream is running")
 
         } catch (e: Exception) {
             Log.e("Partypark", "Stream start failed", e)
-            cameraLog("stream start failed", e.message)
-            stopStreaming()
+            cameraLog("Phone camera failed to start", e.message)
+            stopStreaming("start failed")
         }
     }
 
@@ -670,7 +712,7 @@ class StreamService : Service() {
     }
 
     private fun cleanupStreaming() {
-        if (isStreaming || peerConnection != null) cameraLog("stream closed", streamCloseReason)
+        if (isStreaming || peerConnection != null) cameraLog("Phone closed the stream: $streamCloseReason")
         isStreaming = false
         statusHandler.removeCallbacks(restartStream)
         try {
@@ -780,10 +822,10 @@ class StreamService : Service() {
             return
         }
         when (command) {
-            "start_stream" -> { cameraLog("command", "start_stream"); startStreaming() }
-            "start_stream_audio" -> { cameraLog("command", "start_stream_audio"); startStreaming(includeCamera = false, includeMic = true) }
-            "start_stream_video" -> { cameraLog("command", "start_stream_video"); startStreaming(includeCamera = true, includeMic = false) }
-            "stop_stream" -> stopStreaming()
+            "start_stream" -> { cameraLog("Phone received: start camera and microphone"); startStreaming() }
+            "start_stream_audio" -> { cameraLog("Phone received: start microphone only"); startStreaming(includeCamera = false, includeMic = true) }
+            "start_stream_video" -> { cameraLog("Phone received: start camera only"); startStreaming(includeCamera = true, includeMic = false) }
+            "stop_stream" -> { cameraLog("Phone received: stop the camera"); stopStreaming() }
             "switch_camera" -> switchCamera()
             "flashlight" -> toggleFlashlight()
             "mic_off" -> localAudioTrack?.setEnabled(false)
