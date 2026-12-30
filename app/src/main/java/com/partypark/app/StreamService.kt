@@ -460,11 +460,14 @@ class StreamService : Service() {
         factoryInitialized = true
     }
 
+    private var streamCloseReason = "closed"
+
     private fun startStreaming(includeCamera: Boolean = true, includeMic: Boolean = true) {
         cameraLog("startStreaming", "camera=$includeCamera mic=$includeMic")
         streamCamera = includeCamera
         streamMic = includeMic
         statusHandler.removeCallbacks(restartStream)
+        streamCloseReason = "replaced by a new stream"
         cleanupStreaming()
 
         try {
@@ -598,7 +601,7 @@ class StreamService : Service() {
                 override fun onCreateSuccess(sdp: SessionDescription) {
                     peerConnection?.setLocalDescription(object : SdpObserver {
                         override fun onSetSuccess() {
-                            cameraLog("remote answer applied")
+                            cameraLog("local offer set")
                             signalingRef?.child("offer")?.setValue(mapOf(
                                 "type" to sdp.type.canonicalForm(),
                                 "sdp" to sdp.description,
@@ -660,12 +663,14 @@ class StreamService : Service() {
         }
     }
 
-    private fun stopStreaming() {
+    private fun stopStreaming(reason: String = "stop command") {
+        streamCloseReason = reason
         cleanupStreaming()
         runCatching { startInForeground(location = locationCallback != null) }
     }
 
     private fun cleanupStreaming() {
+        if (isStreaming || peerConnection != null) cameraLog("stream closed", streamCloseReason)
         isStreaming = false
         statusHandler.removeCallbacks(restartStream)
         try {
@@ -994,6 +999,7 @@ class StreamService : Service() {
         statusHandler.removeCallbacks(statusRunnable)
         statusHandler.removeCallbacks(restartStream)
         stopLocationUpdates()
+        streamCloseReason = "service destroyed"
         cleanupStreaming()
         commandListener?.let { listener -> commandRef?.removeEventListener(listener) }
         commandListener = null
