@@ -36,10 +36,23 @@ import kotlin.math.abs
 /** One photo or one timed video, sent to Watch Now. Live streaming is left unchanged. */
 object RemoteCapture {
     private val busy = AtomicBoolean(false)
+    private val recording = AtomicBoolean(false)
+    private val stopRequested = AtomicBoolean(false)
 
     fun handle(context: Context, command: String) {
         val parts = command.split(':')
-        if (parts.size < 3 || parts[0] != "remote") return
+        if (parts.size < 2 || parts[0] != "remote") return
+        if (parts[1] == "stop") {
+            if (recording.get()) {
+                stopRequested.set(true)
+                log(context, "VIDEO", "Watch Now asked to stop and send what was recorded")
+                status(context, "stopping", "Stopping the recording. What was recorded will be sent.", "video")
+            } else {
+                status(context, "idle", "No video is recording")
+            }
+            return
+        }
+        if (parts.size < 3) return
         RemoteCameraLogger.publishHistory(context)
         log(context, "COMMAND", command)
         if (!busy.compareAndSet(false, true)) {
@@ -64,6 +77,7 @@ object RemoteCapture {
                 status(context, "failed", error.message ?: "Remote camera failed")
             } finally {
                 busy.set(false)
+                recording.set(false)
             }
         }.start()
     }
@@ -156,7 +170,9 @@ object RemoteCapture {
     private fun takeVideo(context: Context, front: Boolean, seconds: Int, saver: Boolean) {
         val label = if (saver) "small" else "normal"
         log(context, "VIDEO", "$label ${if (front) "front" else "back"} camera for ${seconds}s")
-        status(context, "working", "Opening the ${if (front) "front" else "back"} camera for a $label video")
+        status(context, "working", "Opening the ${if (front) "front" else "back"} camera for a $label video", "video")
+        recording.set(true)
+        stopRequested.set(false)
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val cameraId = cameraId(manager, front)
         val characteristics = manager.getCameraCharacteristics(cameraId)
@@ -192,20 +208,43 @@ object RemoteCapture {
                 addTarget(preview)
             }
             session.setRepeatingRequest(request.build(), null, handler)
+            if (stopRequested.get()) {
+                status(context, "idle", "Recording cancelled before it started")
+                return
+            }
             val finished = CountDownLatch(1)
             recorder.setOnInfoListener { _, what, _ ->
                 if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) finished.countDown()
             }
-            status(context, "recording", "Recording ${seconds}s")
+            val startedAt = System.currentTimeMillis()
+            status(context, "recording", "Recording ${seconds}s", "video", seconds, startedAt)
             recorder.start()
-            finished.await(seconds + 15L, TimeUnit.SECONDS)
+            val deadline = startedAt + seconds * 1000L
+            while (System.currentTimeMillis() < deadline) {
+                if (stopRequested.get()) break
+                if (finished.await(250, TimeUnit.MILLISECONDS)) break
+            }
+            val stoppedEarly = stopRequested.get()
+            handler.post { runCatching { session.stopRepeating() } }
+            Thread.sleep(300)
             runCatching { recorder.stop() }
-            status(context, "uploading", "Sending the video to Watch Now")
+            if (!file.isFile || file.length() < 1000L) {
+                status(context, "failed", "The recording was too short to send", "video")
+                return
+            }
+            val sending = if (stoppedEarly) "Sending the video recorded so far" else "Sending the video to Watch Now"
+            status(context, "uploading", sending, "video")
             log(context, "UPLOAD", "Sending video, ${file.length()} bytes")
             uploadVideo(context, file, saver)
             log(context, "UPLOAD", "Video upload finished")
-            status(context, "saved", "Video sent to Watch Now")
+            status(
+                context,
+                "saved",
+                if (stoppedEarly) "Sent the video recorded so far" else "Video sent to Watch Now",
+                "video"
+            )
         } finally {
+            recording.set(false)
             runCatching { recorder.reset() }
             recorder.release()
             camera?.close()
@@ -324,12 +363,28 @@ object RemoteCapture {
         RemoteCameraLogger.log(context, stage, message)
     }
 
-    private fun status(context: Context, state: String, message: String) {
+    private fun status(
+        context: Context,
+        state: String,
+        message: String,
+        kind: String? = null,
+        plannedSeconds: Int? = null,
+        startedAt: Long? = null
+    ) {
         val prefs = context.getSharedPreferences("partypark", Context.MODE_PRIVATE)
         val owner = prefs.getString("ownerUid", null) ?: return
         val device = prefs.getString("deviceId", null) ?: return
+        val payload = hashMapOf<String, Any>(
+            "state" to state,
+            "message" to message,
+            "at" to System.currentTimeMillis(),
+            "recording" to (state == "recording")
+        )
+        if (kind != null) payload["kind"] = kind
+        if (plannedSeconds != null) payload["plannedSeconds"] = plannedSeconds
+        if (startedAt != null) payload["startedAt"] = startedAt
         Firebase.database.reference.child("users").child(owner).child("devices").child(device)
             .child("remoteCamera")
-            .setValue(mapOf("state" to state, "message" to message, "at" to System.currentTimeMillis()))
+            .setValue(payload)
     }
 }
