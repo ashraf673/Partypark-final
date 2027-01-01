@@ -613,6 +613,7 @@ class StreamService : Service() {
                         PeerConnection.IceConnectionState.COMPLETED -> {
                             streamRestarts = 0
                             statusHandler.removeCallbacks(restartStream)
+                            scheduleSendCheck()
                         }
                         PeerConnection.IceConnectionState.FAILED -> {
                             statusHandler.removeCallbacks(restartStream)
@@ -726,6 +727,47 @@ class StreamService : Service() {
         }
     }
 
+    private var sendCheck: Runnable? = null
+
+    private fun scheduleSendCheck() {
+        sendCheck?.let { statusHandler.removeCallbacks(it) }
+        val check = Runnable {
+            val connection = peerConnection
+            if (!isStreaming || connection == null) return@Runnable
+            try {
+                connection.getStats { report ->
+                    var video = 0L
+                    var audio = 0L
+                    for (stat in report.statsMap.values) {
+                        if (stat.type != "outbound-rtp") continue
+                        val bytes = statNumber(stat.members["bytesSent"])
+                        when (stat.members["kind"]) {
+                            "video" -> video = bytes
+                            "audio" -> audio = bytes
+                        }
+                    }
+                    if (video > 0L || audio > 0L) {
+                        cameraLog("Phone is sending the live picture ($video video bytes, $audio audio bytes)")
+                    } else {
+                        cameraLog("Phone is connected but has not sent any picture yet")
+                    }
+                }
+            } catch (error: Exception) {
+                cameraLog("Phone could not read the send status", error.message)
+            }
+        }
+        sendCheck = check
+        statusHandler.postDelayed(check, 4000)
+    }
+
+    private fun statNumber(value: Any?): Long {
+        return when (value) {
+            is Number -> value.toLong()
+            is java.math.BigInteger -> value.toLong()
+            else -> value?.toString()?.toLongOrNull() ?: 0L
+        }
+    }
+
     private fun stopStreaming(reason: String = "stop command") {
         streamCloseReason = reason
         cleanupStreaming()
@@ -735,6 +777,7 @@ class StreamService : Service() {
     private fun cleanupStreaming() {
         if (isStreaming || peerConnection != null) cameraLog("Phone closed the stream: $streamCloseReason")
         isStreaming = false
+        sendCheck?.let { statusHandler.removeCallbacks(it) }
         statusHandler.removeCallbacks(restartStream)
         try {
             viewerCandidatesListener?.let { signalingRef?.child("viewerCandidates")?.removeEventListener(it) }
