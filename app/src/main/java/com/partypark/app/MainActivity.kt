@@ -654,6 +654,7 @@ class MainActivity : AppCompatActivity() {
                     prefs.edit().putString("personalUid", user.uid).putString("personalEmail", user.email.orEmpty()).putBoolean("personalAccountLinked", true).apply()
                     PersonalAccountSync.restore(this, user.uid, applyProfile = false) { _ ->
                         registerDevice(ownerUid, name)
+                        PersonalAccountSync.retireOldRoomMembers(this)
                         prefs.edit().putLong("photoBackupEnabledAt", System.currentTimeMillis()).putBoolean("photoBackupEnabled", true).apply()
                         PhotoBackupScheduler.schedulePeriodic(applicationContext)
                         PersonalAccountSync.lookupEarlier(user.uid) { earlier ->
@@ -763,7 +764,8 @@ class MainActivity : AppCompatActivity() {
             "online" to false,
             "lastSeen" to System.currentTimeMillis(),
             "username" to (prefs.getString("deviceName", name ?: "Guest") ?: "Guest"),
-            "personalEmail" to (prefs.getString("personalEmail", "") ?: "")
+            "personalEmail" to (prefs.getString("personalEmail", "") ?: ""),
+            "personalUid" to (prefs.getString("personalUid", "") ?: "")
         )
 
         Firebase.database.reference

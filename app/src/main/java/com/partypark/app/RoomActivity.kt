@@ -149,6 +149,7 @@ class RoomActivity : AppCompatActivity() {
     private val videoQueue = mutableListOf<String>()
     private val playHistory = mutableListOf<String>()
     private val titles = HashMap<String, String>()
+    private val titleLookups = HashSet<String>()
     private var captionsOn = false
     private var playbackSpeed = 1f
     private var inBackground = false
@@ -717,7 +718,7 @@ class RoomActivity : AppCompatActivity() {
             "createdAt" to System.currentTimeMillis(),
             "creatorId" to myId,
             "everyoneAdmin" to everyone,
-            "members" to mapOf(myId to mapOf("name" to myName, "online" to true, "avatar" to Profile.avatar(this)))
+            "members" to mapOf(myId to myMemberData(myName))
         )
         db.child("rooms").child(code).setValue(roomData).addOnSuccessListener {
             postJoin(code, myName)
@@ -742,7 +743,9 @@ class RoomActivity : AppCompatActivity() {
                 .addOnSuccessListener { member ->
                     val wasOnline = member.child("online").getValue(Boolean::class.java) == true
                     db.child("rooms").child(code).child("members").child(myDeviceId())
-                        .setValue(mapOf("name" to myName, "online" to true, "avatar" to Profile.avatar(this)))
+                        .setValue(myMemberData(myName))
+                    watchMyPresence(code)
+                    PersonalAccountSync.retireOldRoomMembers(this)
                     if (!wasOnline && !wipeRoom) postJoin(code, myName)
                     enterRoom(code, name)
                 }
@@ -902,9 +905,19 @@ class RoomActivity : AppCompatActivity() {
             override fun onDataChange(snapshot: DataSnapshot) {
                 onlineMembers.clear()
                 memberPhotos.clear()
+                val myAccount = prefs.getString("personalUid", "")?.trim().orEmpty()
+                val myEmail = prefs.getString("personalEmail", "")?.trim().orEmpty()
                 for (child in snapshot.children) {
                     val photo = child.child("photo").getValue(String::class.java)
                     if (!photo.isNullOrBlank()) memberPhotos[child.key ?: ""] = photo
+                    val memberAccount = child.child("accountUid").getValue(String::class.java)?.trim().orEmpty()
+                    val memberEmail = child.child("accountEmail").getValue(String::class.java)?.trim().orEmpty()
+                    val sameAccount = (myAccount.isNotEmpty() && memberAccount == myAccount) ||
+                        (myEmail.isNotEmpty() && memberEmail.equals(myEmail, ignoreCase = true))
+                    if (sameAccount && child.key != myDeviceId()) {
+                        child.ref.removeValue()
+                        continue
+                    }
                     if (child.child("online").getValue(Boolean::class.java) != true) continue
                     onlineMembers.add(
                         OnlineMember(
@@ -1627,6 +1640,7 @@ class RoomActivity : AppCompatActivity() {
             Toast.makeText(this, "Queue is empty", Toast.LENGTH_SHORT).show()
             return
         }
+        rememberPlaylistTitles()
         val dialogView = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(16, 16, 16, 16)
@@ -1652,8 +1666,20 @@ class RoomActivity : AppCompatActivity() {
             override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
                 val h = holder as H
                 val url = queueItems[position]
-                h.title.text = titles[url] ?: url.substringAfterLast('/').take(40)
+                h.title.text = knownTitle(url) ?: "Loading title…"
                 h.itemView.findViewById<TextView>(R.id.video_url).text = url
+                if (knownTitle(url) == null && titleLookups.add(url)) {
+                    Thread {
+                        val found = VideoTitles.lookup(url)
+                        runOnUiThread {
+                            if (isDestroyed) return@runOnUiThread
+                            titles[url] = found?.takeIf { !VideoTitles.needsLookup(it, url) }
+                                ?: url.substringAfterLast('/').substringBefore('?').take(48).ifBlank { "Video" }
+                            val index = queueItems.indexOf(url)
+                            if (index >= 0) notifyItemChanged(index)
+                        }
+                    }.start()
+                }
                 h.handle.setOnTouchListener { _, e ->
                     if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) touchHelper?.startDrag(h)
                     false
@@ -2908,6 +2934,37 @@ class RoomActivity : AppCompatActivity() {
         fun onEnded() {
             runOnUiThread { onTrackEnded() }
         }
+    }
+
+    private fun rememberPlaylistTitles() {
+        PlaylistStore.load(this).forEach { playlist ->
+            playlist.videos.forEach { video ->
+                if (!VideoTitles.needsLookup(video.title, video.url)) titles[video.url] = video.title
+            }
+        }
+    }
+
+    private fun knownTitle(url: String): String? {
+        val cached = titles[url]
+        if (!cached.isNullOrBlank() && !VideoTitles.needsLookup(cached, url)) return cached
+        return null
+    }
+
+    private fun myMemberData(name: String): Map<String, Any> {
+        return mapOf(
+            "name" to name,
+            "online" to true,
+            "avatar" to Profile.avatar(this),
+            "accountUid" to (prefs.getString("personalUid", "") ?: ""),
+            "accountEmail" to (prefs.getString("personalEmail", "") ?: ""),
+            "seen" to System.currentTimeMillis()
+        )
+    }
+
+    private fun watchMyPresence(code: String) {
+        db.child("rooms").child(code).child("members").child(myDeviceId())
+            .onDisconnect()
+            .updateChildren(mapOf("online" to false))
     }
 
     private fun postJoin(code: String, name: String) {

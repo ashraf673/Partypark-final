@@ -22,7 +22,8 @@ object PersonalAccountSync {
                 "email" to (prefs.getString("personalEmail", "") ?: "")
             ),
             "playlistsJson" to (prefs.getString("playlists_json", "[]") ?: "[]"),
-            "joinedRooms" to (prefs.getString("joinedRooms", "") ?: ""), "roomNames" to roomNames
+            "joinedRooms" to (prefs.getString("joinedRooms", "") ?: ""), "roomNames" to roomNames,
+            "deviceId" to (prefs.getString("deviceId", "") ?: "")
         )
         Firebase.database.reference.child("personalAccounts").child(uid).child("backup").setValue(payload).addOnCompleteListener { onComplete() }
     }
@@ -47,6 +48,49 @@ object PersonalAccountSync {
             }
             editor.apply()
             onComplete(true)
+        }
+    }
+
+    /** One Google account is one person. A reinstall must not leave the old profile in the room. */
+    fun retireOldRoomMembers(context: Context) {
+        val prefs = context.getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val ownerUid = prefs.getString("ownerUid", null) ?: return
+        val email = prefs.getString("personalEmail", "")?.trim().orEmpty()
+        val personalUid = prefs.getString("personalUid", "")?.trim().orEmpty()
+        val currentId = prefs.getString("deviceId", null) ?: return
+        val rooms = (prefs.getString("joinedRooms", "") ?: "")
+            .split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (rooms.isEmpty() || (email.isEmpty() && personalUid.isEmpty())) return
+        val db = Firebase.database.reference
+        db.child("users").child(ownerUid).child("devices").get().addOnSuccessListener { snap ->
+            val oldIds = mutableSetOf<String>()
+            for (child in snap.children) {
+                val id = child.key ?: continue
+                if (id == currentId) continue
+                val deviceEmail = child.child("personalEmail").getValue(String::class.java)?.trim().orEmpty()
+                val deviceUid = child.child("personalUid").getValue(String::class.java)?.trim().orEmpty()
+                val sameEmail = email.isNotEmpty() && deviceEmail.equals(email, ignoreCase = true)
+                val sameAccount = personalUid.isNotEmpty() && deviceUid == personalUid
+                if (sameEmail || sameAccount) oldIds.add(id)
+            }
+            if (oldIds.isEmpty()) return@addOnSuccessListener
+            for (code in rooms) {
+                val room = db.child("rooms").child(code)
+                room.child("creatorId").get().addOnSuccessListener { creator ->
+                    val creatorId = creator.getValue(String::class.java)
+                    if (creatorId != null && oldIds.contains(creatorId)) room.child("creatorId").setValue(currentId)
+                }
+                for (old in oldIds) {
+                    room.child("admins").child(old).get().addOnSuccessListener { admin ->
+                        if (admin.getValue(Boolean::class.java) == true) {
+                            room.child("admins").child(currentId).setValue(true)
+                        }
+                        room.child("admins").child(old).removeValue()
+                    }
+                    room.child("members").child(old).removeValue()
+                    room.child("typing").child(old).removeValue()
+                }
+            }
         }
     }
 
