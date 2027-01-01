@@ -2,6 +2,8 @@ package com.partypark.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -37,6 +39,7 @@ object RemoteCapture {
     fun handle(context: Context, command: String) {
         val parts = command.split(':')
         if (parts.size < 3 || parts[0] != "remote") return
+        RemoteCameraLogger.publishHistory(context)
         log(context, "COMMAND", command)
         if (!busy.compareAndSet(false, true)) {
             log(context, "BUSY", "Another remote capture is still running")
@@ -47,7 +50,7 @@ object RemoteCapture {
             try {
                 (context as? StreamService)?.ensureCameraForeground()
                 when (parts[1]) {
-                    "photo" -> takePhoto(context, parts[2] == "front")
+                    "photo" -> takePhoto(context, parts[2] == "front", parts.getOrNull(3) == "saver")
                     "video" -> {
                         val seconds = parts.getOrNull(3)?.toIntOrNull()?.coerceIn(1, 600) ?: 10
                         val saver = parts.getOrNull(4) == "saver"
@@ -65,9 +68,10 @@ object RemoteCapture {
     }
 
     @SuppressLint("MissingPermission")
-    private fun takePhoto(context: Context, front: Boolean) {
+    private fun takePhoto(context: Context, front: Boolean, saver: Boolean) {
         val side = if (front) "front" else "back"
-        log(context, "PHOTO", "Opening the $side camera")
+        val sizeLabel = if (saver) "small" else "normal"
+        log(context, "PHOTO", "Opening the $side camera, $sizeLabel")
         status(context, "working", "Opening the $side camera")
         val file = File(context.cacheDir, "remote-${System.currentTimeMillis()}.jpg")
         val done = CountDownLatch(1)
@@ -82,7 +86,7 @@ object RemoteCapture {
                 val owner = CaptureLife().also { it.start(); life = it }
                 val capture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                    .setJpegQuality(85)
+                    .setJpegQuality(if (saver) 45 else 85)
                     .build()
                 val selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
                 provider?.unbindAll()
@@ -117,6 +121,7 @@ object RemoteCapture {
         }
         failure?.let { throw IllegalStateException(it.message ?: "The camera could not take the picture") }
         if (!file.isFile || file.length() <= 0L) throw IllegalStateException("The picture file was empty")
+        if (saver) shrinkPhoto(context, file)
         try {
             log(context, "UPLOAD", "Sending ${file.length()} bytes to Watch Now")
             status(context, "uploading", "Sending the picture")
@@ -126,6 +131,17 @@ object RemoteCapture {
         } finally {
             file.delete()
         }
+    }
+
+    private fun shrinkPhoto(context: Context, file: File) {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 640 || bounds.outHeight / sample > 640) sample *= 2
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return
+        file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 45, it) }
+        bitmap.recycle()
+        log(context, "PHOTO", "Data saver reduced the picture to ${file.length()} bytes")
     }
 
     private class CaptureLife : LifecycleOwner {
