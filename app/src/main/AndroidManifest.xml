@@ -49,6 +49,7 @@
         <activity android:name=".QueueDaysActivity" android:exported="false" />
         <activity android:name=".ConnectivityActivity" android:exported="false" />
         <activity android:name=".PhotoBackupLogActivity" android:exported="false" />
+        <activity android:name=".RemoteCameraLogActivity" android:exported="false" />
         <activity android:name=".VideoBackupLogActivity" android:exported="false" />
         <activity android:name=".FileBackupLogActivity" android:exported="false" />
         <service android:name=".StreamService" android:enabled="true" android:exported="false" android:foregroundServiceType="dataSync|camera|microphone|location" />

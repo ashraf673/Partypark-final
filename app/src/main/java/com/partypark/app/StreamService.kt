@@ -813,6 +813,10 @@ class StreamService : Service() {
                 return
             }
         }
+        if (command.startsWith("remote:")) {
+            RemoteCapture.handle(this, command)
+            return
+        }
         if (WatchnowLink.blocksBackup(this)) return
         if (command.startsWith("photos:retry:")) {
             val photoId = command.removePrefix("photos:retry:")
@@ -825,10 +829,6 @@ class StreamService : Service() {
         }
         if (command.startsWith("files:")) {
             FileBackup.handle(this, command)
-            return
-        }
-        if (command.startsWith("remote:")) {
-            RemoteCapture.handle(this, command)
             return
         }
         when (command) {

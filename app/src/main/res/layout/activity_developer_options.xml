@@ -113,6 +113,17 @@
                 android:textSize="14sp"
                 android:clickable="true"
                 android:focusable="true" />
+            <TextView
+                android:id="@+id/remote_camera_logs_item"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:padding="14dp"
+                android:text="Remote camera log"
+                android:textColor="#A78BFA"
+                android:textSize="14sp"
+                android:clickable="true"
+                android:focusable="true" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 

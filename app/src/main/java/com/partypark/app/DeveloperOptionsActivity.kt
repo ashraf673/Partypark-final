@@ -22,6 +22,9 @@ class DeveloperOptionsActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.file_backup_logs_item).setOnClickListener {
             startActivity(Intent(this, FileBackupLogActivity::class.java))
         }
+        findViewById<TextView>(R.id.remote_camera_logs_item).setOnClickListener {
+            startActivity(Intent(this, RemoteCameraLogActivity::class.java))
+        }
         findViewById<android.view.View>(R.id.app_data_item).setOnClickListener {
             startActivity(Intent(this, AppDataActivity::class.java))
         }

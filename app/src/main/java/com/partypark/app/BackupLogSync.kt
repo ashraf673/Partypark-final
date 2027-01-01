@@ -68,6 +68,7 @@ internal object BackupLogSync {
     private fun raw(context: Context, kind: String): String = when (kind) {
         "video" -> VideoBackupLogger.raw(context)
         "file" -> FileBackupLogger.raw(context)
+        "remote" -> RemoteCameraLogger.raw(context)
         else -> PhotoBackupLogger.raw(context)
     }
 
@@ -75,6 +76,7 @@ internal object BackupLogSync {
         when (kind) {
             "video" -> VideoBackupLogger.replace(context, text)
             "file" -> FileBackupLogger.replace(context, text)
+            "remote" -> RemoteCameraLogger.replace(context, text)
             else -> PhotoBackupLogger.replace(context, text)
         }
     }

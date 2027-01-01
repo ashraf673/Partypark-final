@@ -2,17 +2,26 @@ package com.partypark.app
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
-import android.media.ImageReader
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Size
+import android.view.Surface
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import com.google.firebase.database.ktx.database
 import com.google.firebase.ktx.Firebase
 import java.io.File
@@ -28,7 +37,9 @@ object RemoteCapture {
     fun handle(context: Context, command: String) {
         val parts = command.split(':')
         if (parts.size < 3 || parts[0] != "remote") return
+        log(context, "COMMAND", command)
         if (!busy.compareAndSet(false, true)) {
+            log(context, "BUSY", "Another remote capture is still running")
             status(context, "failed", "The phone is already taking a photo or video")
             return
         }
@@ -45,6 +56,7 @@ object RemoteCapture {
                     else -> status(context, "failed", "Unknown remote camera command")
                 }
             } catch (error: Exception) {
+                log(context, "ERROR", error.message ?: error.javaClass.simpleName)
                 status(context, "failed", error.message ?: "Remote camera failed")
             } finally {
                 busy.set(false)
@@ -54,67 +66,79 @@ object RemoteCapture {
 
     @SuppressLint("MissingPermission")
     private fun takePhoto(context: Context, front: Boolean) {
-        status(context, "working", "Opening the ${if (front) "front" else "back"} camera")
-        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val cameraId = cameraId(manager, front)
-        val characteristics = manager.getCameraCharacteristics(cameraId)
-        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?: throw IllegalStateException("This camera cannot take a photo")
-        val size = closest(map.getOutputSizes(ImageFormat.JPEG), 1280, 720)
-        val orientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        val thread = HandlerThread("remote-photo").also { it.start() }
-        val handler = Handler(thread.looper)
-        var camera: CameraDevice? = null
-        var reader: ImageReader? = null
-        try {
-            camera = open(manager, cameraId, handler)
-            reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 1)
-            val imageReady = CountDownLatch(1)
-            var jpeg: ByteArray? = null
-            reader.setOnImageAvailableListener({ images ->
-                val image = images.acquireNextImage() ?: return@setOnImageAvailableListener
-                val buffer = image.planes[0].buffer
-                val bytes = ByteArray(buffer.remaining())
-                buffer.get(bytes)
-                image.close()
-                jpeg = bytes
-                imageReady.countDown()
-            }, handler)
-            val session = session(camera, listOf(reader.surface), handler)
-            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(reader.surface)
-                set(CaptureRequest.JPEG_ORIENTATION, orientation)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            }
-            status(context, "working", "Taking the picture")
-            val captured = CountDownLatch(1)
-            session.capture(request.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) {
-                    captured.countDown()
-                }
-            }, handler)
-            if (!captured.await(8, TimeUnit.SECONDS) || !imageReady.await(8, TimeUnit.SECONDS)) {
-                throw IllegalStateException("The camera did not return a picture")
-            }
-            val bytes = jpeg ?: throw IllegalStateException("The picture was empty")
-            val file = File(context.cacheDir, "remote-${System.currentTimeMillis()}.jpg")
-            file.writeBytes(bytes)
+        val side = if (front) "front" else "back"
+        log(context, "PHOTO", "Opening the $side camera")
+        status(context, "working", "Opening the $side camera")
+        val file = File(context.cacheDir, "remote-${System.currentTimeMillis()}.jpg")
+        val done = CountDownLatch(1)
+        var failure: Exception? = null
+        var provider: ProcessCameraProvider? = null
+        var life: CaptureLife? = null
+        val main = Handler(Looper.getMainLooper())
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
             try {
-                uploadPhoto(context, file)
-            } finally {
-                file.delete()
+                provider = future.get()
+                val owner = CaptureLife().also { it.start(); life = it }
+                val capture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setJpegQuality(85)
+                    .build()
+                val selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                provider?.unbindAll()
+                provider?.bindToLifecycle(owner, selector, capture)
+                log(context, "PHOTO", "Camera is open. Taking the picture")
+                status(context, "working", "Taking the picture")
+                capture.takePicture(
+                    ImageCapture.OutputFileOptions.Builder(file).build(),
+                    ContextCompat.getMainExecutor(context),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                            log(context, "PHOTO", "Picture saved, ${file.length()} bytes")
+                            done.countDown()
+                        }
+                        override fun onError(exception: ImageCaptureException) {
+                            failure = exception
+                            done.countDown()
+                        }
+                    }
+                )
+            } catch (error: Exception) {
+                failure = error
+                done.countDown()
             }
+        }, ContextCompat.getMainExecutor(context))
+        if (!done.await(25, TimeUnit.SECONDS)) {
+            throw IllegalStateException("The camera took too long. Stop the live camera and try again.")
+        }
+        main.post {
+            runCatching { provider?.unbindAll() }
+            runCatching { life?.stop() }
+        }
+        failure?.let { throw IllegalStateException(it.message ?: "The camera could not take the picture") }
+        if (!file.isFile || file.length() <= 0L) throw IllegalStateException("The picture file was empty")
+        try {
+            log(context, "UPLOAD", "Sending ${file.length()} bytes to Watch Now")
+            status(context, "uploading", "Sending the picture")
+            uploadPhoto(context, file)
+            log(context, "UPLOAD", "Picture upload finished")
             status(context, "saved", "Picture sent to Watch Now")
         } finally {
-            reader?.close()
-            camera?.close()
-            thread.quitSafely()
+            file.delete()
         }
+    }
+
+    private class CaptureLife : LifecycleOwner {
+        private val registry = LifecycleRegistry(this)
+        override val lifecycle: Lifecycle = registry
+        fun start() { registry.currentState = Lifecycle.State.RESUMED }
+        fun stop() { registry.currentState = Lifecycle.State.DESTROYED }
     }
 
     @SuppressLint("MissingPermission")
     private fun takeVideo(context: Context, front: Boolean, seconds: Int, saver: Boolean) {
         val label = if (saver) "small" else "normal"
+        log(context, "VIDEO", "$label ${if (front) "front" else "back"} camera for ${seconds}s")
         status(context, "working", "Opening the ${if (front) "front" else "back"} camera for a $label video")
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val cameraId = cameraId(manager, front)
@@ -127,6 +151,9 @@ object RemoteCapture {
         val orientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val file = File(context.cacheDir, "remote-${System.currentTimeMillis()}.mp4")
         val recorder = if (android.os.Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+        val texture = SurfaceTexture(false)
+        texture.setDefaultBufferSize(size.width, size.height)
+        val preview = Surface(texture)
         val thread = HandlerThread("remote-video").also { it.start() }
         val handler = Handler(thread.looper)
         var camera: CameraDevice? = null
@@ -142,9 +169,10 @@ object RemoteCapture {
             recorder.setOutputFile(file.absolutePath)
             recorder.prepare()
             camera = open(manager, cameraId, handler)
-            val session = session(camera, listOf(recorder.surface), handler)
+            val session = session(camera, listOf(recorder.surface, preview), handler)
             val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(recorder.surface)
+                addTarget(preview)
             }
             session.setRepeatingRequest(request.build(), null, handler)
             val finished = CountDownLatch(1)
@@ -156,12 +184,16 @@ object RemoteCapture {
             finished.await(seconds + 15L, TimeUnit.SECONDS)
             runCatching { recorder.stop() }
             status(context, "uploading", "Sending the video to Watch Now")
+            log(context, "UPLOAD", "Sending video, ${file.length()} bytes")
             uploadVideo(context, file)
+            log(context, "UPLOAD", "Video upload finished")
             status(context, "saved", "Video sent to Watch Now")
         } finally {
             runCatching { recorder.reset() }
             recorder.release()
             camera?.close()
+            preview.release()
+            texture.release()
             thread.quitSafely()
             file.delete()
         }
@@ -242,6 +274,10 @@ object RemoteCapture {
 
     private fun closest(sizes: Array<Size>?, width: Int, height: Int): Size {
         return sizes?.minByOrNull { abs(it.width - width) + abs(it.height - height) } ?: Size(width, height)
+    }
+
+    private fun log(context: Context, stage: String, message: String) {
+        RemoteCameraLogger.log(context, stage, message)
     }
 
     private fun status(context: Context, state: String, message: String) {
