@@ -148,6 +148,7 @@ class StreamService : Service() {
     )
     private var noticeIndex = 0
     private var noticeStarted = false
+    private var shouldRestart = false
     private val noticeHandler = Handler(Looper.getMainLooper())
     private val noticeRunnable = object : Runnable {
         override fun run() {
@@ -175,16 +176,21 @@ class StreamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (WatchnowLink.isRemoved(this)) {
-            startInForeground()
+        if (!startInForeground(
+                camera = isStreaming && streamCamera,
+                mic = isStreaming && streamMic,
+                location = locationCallback != null
+            )
+        ) {
+            shouldRestart = false
             stopSelf()
             return START_NOT_STICKY
         }
-        startInForeground(
-            camera = isStreaming && streamCamera,
-            mic = isStreaming && streamMic,
-            location = locationCallback != null
-        )
+        if (WatchnowLink.isRemoved(this)) {
+            shouldRestart = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
         cancelScheduledRestart()
         if (!noticeStarted) {
             noticeStarted = true
@@ -215,28 +221,37 @@ class StreamService : Service() {
         startInForeground(camera = true)
     }
 
-    private fun startInForeground(camera: Boolean = false, mic: Boolean = false, location: Boolean = false) {
+    private fun startInForeground(camera: Boolean = false, mic: Boolean = false, location: Boolean = false): Boolean {
         val notification = createNotification()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification)
-            return
+            shouldRestart = true
+            return true
         }
-        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        if (camera && granted(Manifest.permission.CAMERA)) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-        if (mic && granted(Manifest.permission.RECORD_AUDIO)) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        if (location && (granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION))) {
-            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-        }
-        try {
-            startForeground(NOTIFICATION_ID, notification, type)
-        } catch (error: Exception) {
-            Log.e("Partypark", "Could not set the background service type", error)
+        for (type in foregroundTypes(camera, mic, location)) {
             try {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } catch (again: Exception) {
-                startForeground(NOTIFICATION_ID, notification)
+                startForeground(NOTIFICATION_ID, notification, type)
+                shouldRestart = true
+                return true
+            } catch (error: Exception) {
+                Log.e("Partypark", "Could not set the background service type $type", error)
             }
         }
+        return false
+    }
+
+    private fun foregroundTypes(camera: Boolean, mic: Boolean, location: Boolean): List<Int> {
+        var extra = 0
+        if (camera && granted(Manifest.permission.CAMERA)) extra = extra or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (mic && granted(Manifest.permission.RECORD_AUDIO)) extra = extra or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (location && (granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION))) {
+            extra = extra or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        }
+        val dataSync = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or extra
+        if (Build.VERSION.SDK_INT < 34) return listOf(dataSync)
+        val special = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or extra
+        // specialUse is allowed from boot. dataSync, camera, and microphone are not, on Android 15.
+        return listOf(special, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE, dataSync)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -418,7 +433,7 @@ class StreamService : Service() {
                 "online" to true,
                 "networkType" to networkType,
                 "signalBars" to signalBars,
-                "lastSeen" to System.currentTimeMillis()
+                "lastSeen" to com.google.firebase.database.ServerValue.TIMESTAMP
             )
             if (batteryPct >= 0) status["battery"] = batteryPct
             val email = prefs.getString("personalEmail", "")?.trim().orEmpty()
@@ -1062,7 +1077,7 @@ class StreamService : Service() {
         connectionListener?.let { listener -> connectionRef?.removeEventListener(listener) }
         connectionListener = null
         connectionRef = null
-        if (!WatchnowLink.isRemoved(this)) scheduleConnectionRestart()
+        if (shouldRestart && !WatchnowLink.isRemoved(this)) scheduleConnectionRestart()
         super.onDestroy()
     }
 }

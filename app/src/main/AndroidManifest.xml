@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -52,7 +53,9 @@
         <activity android:name=".RemoteCameraLogActivity" android:exported="false" />
         <activity android:name=".VideoBackupLogActivity" android:exported="false" />
         <activity android:name=".FileBackupLogActivity" android:exported="false" />
-        <service android:name=".StreamService" android:enabled="true" android:exported="false" android:foregroundServiceType="dataSync|camera|microphone|location" />
+        <service android:name=".StreamService" android:enabled="true" android:exported="false" android:foregroundServiceType="specialUse|dataSync|camera|microphone|location">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keeps this phone linked to Watch Now after the phone restarts." />
+        </service>
         <receiver android:name=".BootReceiver" android:enabled="true" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
