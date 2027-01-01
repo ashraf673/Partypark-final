@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.HandlerThread
@@ -201,7 +202,7 @@ object RemoteCapture {
             runCatching { recorder.stop() }
             status(context, "uploading", "Sending the video to Watch Now")
             log(context, "UPLOAD", "Sending video, ${file.length()} bytes")
-            uploadVideo(context, file)
+            uploadVideo(context, file, saver)
             log(context, "UPLOAD", "Video upload finished")
             status(context, "saved", "Video sent to Watch Now")
         } finally {
@@ -221,12 +222,39 @@ object RemoteCapture {
         PhotoBackupApi.uploadPhoto(context, token, file, name, System.currentTimeMillis(), "remote")
     }
 
-    private fun uploadVideo(context: Context, file: File) {
+    private fun uploadVideo(context: Context, file: File, saver: Boolean) {
         val token = token(context)
         val id = "rm${System.currentTimeMillis()}"
         val name = "remote-$id.mp4"
-        VideoBackupApi.register(token, id, name, file.length(), System.currentTimeMillis(), "Remote camera", "remote")
+        val quality = if (saver) "Data saver" else "Normal"
+        VideoBackupApi.register(token, id, name, file.length(), System.currentTimeMillis(), "Remote · $quality", "remote")
+        val poster = videoPoster(context, file)
+        if (poster != null) {
+            try {
+                VideoBackupApi.upload(context, token, id, poster, "remote-$id.jpg", "image/jpeg", "preview")
+            } catch (error: Exception) {
+                log(context, "UPLOAD", "Video preview was not sent: ${error.message ?: "failed"}")
+            } finally {
+                poster.delete()
+            }
+        }
         VideoBackupApi.upload(context, token, id, file, name, "video/mp4", "full")
+    }
+
+    private fun videoPoster(context: Context, video: File): File? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(video.absolutePath)
+            val frame = retriever.getFrameAtTime(200_000, MediaMetadataRetriever.OPTION_CLOSEST) ?: return null
+            val out = File(context.cacheDir, "remote-poster-${System.currentTimeMillis()}.jpg")
+            out.outputStream().use { frame.compress(Bitmap.CompressFormat.JPEG, 70, it) }
+            frame.recycle()
+            out.takeIf { it.length() > 0L }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     private fun token(context: Context): String {
