@@ -63,7 +63,7 @@ internal object VideoBackupApi {
             .put("byteSize", size)
             .put("capturedAt", capturedAt)
             .put("location", location)
-        if (origin == "files") body.put("origin", "files")
+        if (origin == "files" || origin == "remote") body.put("origin", origin)
         json("/v1/videos", "POST", token, body)
     }
 

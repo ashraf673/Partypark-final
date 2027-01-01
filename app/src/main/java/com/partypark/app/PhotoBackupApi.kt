@@ -147,7 +147,7 @@ internal object PhotoBackupApi {
         val id = driveFileId ?: throw IllegalStateException("Drive did not confirm the uploaded file")
         val complete = JSONObject().put("driveFileId", id).put("capturedAt", capturedAt)
             .put("expectedByteSize", expectedByteSize)
-        if (origin == "files") complete.put("origin", "files")
+        if (origin == "files" || origin == "remote") complete.put("origin", origin)
         return jsonRequest(
             "/v1/photos/upload-sessions/$sessionId/complete",
             "POST",

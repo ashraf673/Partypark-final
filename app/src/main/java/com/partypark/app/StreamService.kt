@@ -211,6 +211,10 @@ class StreamService : Service() {
         return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
     }
 
+    internal fun ensureCameraForeground() {
+        startInForeground(camera = true)
+    }
+
     private fun startInForeground(camera: Boolean = false, mic: Boolean = false, location: Boolean = false) {
         val notification = createNotification()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -417,6 +421,8 @@ class StreamService : Service() {
                 "lastSeen" to System.currentTimeMillis()
             )
             if (batteryPct >= 0) status["battery"] = batteryPct
+            val email = prefs.getString("personalEmail", "")?.trim().orEmpty()
+            if (email.isNotEmpty()) status["personalEmail"] = email
 
             // Write only if this phone is still registered. A transaction used to
             // abort when the record was not cached yet, so Online, battery, and
@@ -819,6 +825,10 @@ class StreamService : Service() {
         }
         if (command.startsWith("files:")) {
             FileBackup.handle(this, command)
+            return
+        }
+        if (command.startsWith("remote:")) {
+            RemoteCapture.handle(this, command)
             return
         }
         when (command) {

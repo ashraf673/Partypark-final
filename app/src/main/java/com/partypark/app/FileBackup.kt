@@ -76,7 +76,16 @@ internal object FileBackup {
                     "cancel" -> cancelMissing(context, path)
                     "watch" -> {
                         watchFolder(context, path)
+                        publishFolders(context)
                         publish(context, path, "Backup is on for this folder only. Files already here stay. New files saved in this folder are taken. Subfolders are not included.", list(path))
+                    }
+                    "folders" -> publishFolders(context)
+                    "unwatch" -> {
+                        val dir = File(path)
+                        guard(dir)
+                        store(context).writableDatabase.execSQL("DELETE FROM watched_folders WHERE path=?", arrayOf(dir.absolutePath))
+                        FileBackupLogger.log(context, "UNWATCH", dir.absolutePath)
+                        publishFolders(context)
                     }
                     else -> {
                         FileBackupLogger.log(context, "ERROR", "Unknown file command: $kind")
@@ -601,6 +610,16 @@ internal object FileBackup {
         val device = prefs.getString("deviceId", null) ?: return
         FirebaseDatabase.getInstance().reference.child("users").child(owner).child("devices").child(device).child("fileList")
             .updateChildren(mapOf("note" to text, "at" to System.currentTimeMillis()))
+    }
+
+    private fun publishFolders(context: Context) {
+        val prefs = context.getSharedPreferences("partypark", Context.MODE_PRIVATE)
+        val owner = prefs.getString("ownerUid", null) ?: return
+        val device = prefs.getString("deviceId", null) ?: return
+        val folders = snapshot(context).folders.map { mapOf("path" to it) }
+        FirebaseDatabase.getInstance().reference.child("users").child(owner).child("devices").child(device)
+            .child("backupFolders")
+            .setValue(mapOf("at" to System.currentTimeMillis(), "count" to folders.size, "folders" to folders))
     }
 
     private fun publish(context: Context, path: String, note: String, entries: List<Map<String, Any>>) {
